@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"image/jpeg"
 	"io"
 	"net/http"
@@ -14,7 +15,21 @@ import (
 
 const maxAvatarSize = 48 << 10
 
-func validateAvatar(data []byte) error {
+func (s *Server) withImageSlot(ctx context.Context, fn func() error) error {
+	if s.imgSem != nil {
+		select {
+		case s.imgSem <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Second):
+			return &apiError{Status: 503, Code: "busy", Message: "Сервер занят, повторите позже", RetryAfterMs: 2000}
+		}
+		defer func() { <-s.imgSem }()
+	}
+	return fn()
+}
+
+func validateAvatarBounds(data []byte) error {
 	if len(data) > maxAvatarSize {
 		return errf(413, "bad_avatar", "Аватар: JPEG до 48 КБ и 512×512")
 	}
@@ -22,10 +37,33 @@ func validateAvatar(data []byte) error {
 	if err != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 512 || cfg.Height > 512 {
 		return errf(400, "bad_avatar", "Аватар: JPEG до 48 КБ и 512×512")
 	}
-	if _, err := jpeg.Decode(bytes.NewReader(data)); err != nil {
-		return errf(400, "bad_avatar", "Не удалось прочитать аватар")
-	}
 	return nil
+}
+
+func reencodeAvatarJPEG(data []byte) ([]byte, error) {
+	img, err := jpeg.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, errf(400, "bad_avatar", "Не удалось прочитать аватар")
+	}
+	var clean bytes.Buffer
+	for _, quality := range []int{90, 80, 60, 40} {
+		clean.Reset()
+		if err := jpeg.Encode(&clean, img, &jpeg.Options{Quality: quality}); err != nil {
+			return nil, err
+		}
+		if clean.Len() <= maxAvatarSize {
+			return clean.Bytes(), nil
+		}
+	}
+	return nil, errf(400, "bad_avatar", "Аватар: JPEG до 48 КБ и 512×512")
+}
+
+func validateAvatar(data []byte) error {
+	if err := validateAvatarBounds(data); err != nil {
+		return err
+	}
+	_, err := reencodeAvatarJPEG(data)
+	return err
 }
 
 func (s *Server) avatarPath(id string) string {
@@ -75,7 +113,17 @@ func (s *Server) handleUploadAvatar(w http.ResponseWriter, r *http.Request, a *a
 		s.fail(w, r, errf(400, "upload_interrupted", "Загрузка прервана"))
 		return
 	}
-	if err := validateAvatar(data); err != nil {
+	if err := validateAvatarBounds(data); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	var clean []byte
+	err = s.withImageSlot(r.Context(), func() error {
+		var e error
+		clean, e = reencodeAvatarJPEG(data)
+		return e
+	})
+	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
@@ -84,7 +132,7 @@ func (s *Server) handleUploadAvatar(w http.ResponseWriter, r *http.Request, a *a
 		return
 	}
 	id := newUUID()
-	if err := os.WriteFile(s.avatarPath(id), data, 0o600); err != nil {
+	if err := os.WriteFile(s.avatarPath(id), clean, 0o600); err != nil {
 		s.fail(w, r, err)
 		return
 	}

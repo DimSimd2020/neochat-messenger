@@ -18,7 +18,7 @@ import (
 // password verifier or a backup key. Unknown logins have the same response shape.
 // login may be a nickname or a verified email; response includes canonical username.
 func (s *Server) handlePasswordSalt(w http.ResponseWriter, r *http.Request) {
-	if !s.limits.allow("salt:"+clientIP(r), 60, 15*time.Minute) {
+	if !s.limits.allow("salt:"+clientIP(r), 20, 15*time.Minute) {
 		s.fail(w, r, errRateLimited(time.Minute))
 		return
 	}
@@ -70,6 +70,39 @@ func (s *Server) photoPath(id string) string {
 	return filepath.Join(s.cfg.DataDir, "avatars", id+"-full.jpg")
 }
 
+func reencodePhotoAndThumb(data []byte, width, height int) ([]byte, []byte, error) {
+	src, err := jpeg.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, nil, errBadRequest
+	}
+	var clean bytes.Buffer
+	if err = jpeg.Encode(&clean, src, &jpeg.Options{Quality: 90}); err != nil {
+		return nil, nil, err
+	}
+	// A small square thumbnail for chat rows; the full image is re-encoded without EXIF.
+	side := min(width, height)
+	thumb := image.NewRGBA(image.Rect(0, 0, 256, 256))
+	for y := 0; y < 256; y++ {
+		for x := 0; x < 256; x++ {
+			thumb.Set(x, y, src.At((width-side)/2+x*side/256, (height-side)/2+y*side/256))
+		}
+	}
+	var small bytes.Buffer
+	for _, quality := range []int{80, 60, 40} {
+		small.Reset()
+		if err = jpeg.Encode(&small, thumb, &jpeg.Options{Quality: quality}); err != nil {
+			return nil, nil, err
+		}
+		if small.Len() <= maxAvatarSize {
+			break
+		}
+	}
+	if small.Len() > maxAvatarSize {
+		return nil, nil, errf(400, "bad_photo", "Не удалось подготовить миниатюру")
+	}
+	return clean.Bytes(), small.Bytes(), nil
+}
+
 func (s *Server) handleUploadPhoto(w http.ResponseWriter, r *http.Request, a *authCtx) {
 	if !s.limits.allow("avatar:"+a.UserID, 30, time.Hour) {
 		s.fail(w, r, errRateLimited(time.Hour))
@@ -85,32 +118,14 @@ func (s *Server) handleUploadPhoto(w http.ResponseWriter, r *http.Request, a *au
 		s.fail(w, r, errf(400, "bad_photo", "Фото: JPEG до 8 МБ и 4096×4096"))
 		return
 	}
-	src, err := jpeg.Decode(bytes.NewReader(data))
+	var clean, small []byte
+	err = s.withImageSlot(r.Context(), func() error {
+		var e error
+		clean, small, e = reencodePhotoAndThumb(data, cfg.Width, cfg.Height)
+		return e
+	})
 	if err != nil {
-		s.fail(w, r, errBadRequest)
-		return
-	}
-	// A small square thumbnail for chat rows; the complete image stays intact.
-	side := min(cfg.Width, cfg.Height)
-	thumb := image.NewRGBA(image.Rect(0, 0, 256, 256))
-	for y := 0; y < 256; y++ {
-		for x := 0; x < 256; x++ {
-			thumb.Set(x, y, src.At((cfg.Width-side)/2+x*side/256, (cfg.Height-side)/2+y*side/256))
-		}
-	}
-	var small bytes.Buffer
-	for _, quality := range []int{80, 60, 40} {
-		small.Reset()
-		if err = jpeg.Encode(&small, thumb, &jpeg.Options{Quality: quality}); err != nil {
-			s.fail(w, r, err)
-			return
-		}
-		if small.Len() <= maxAvatarSize {
-			break
-		}
-	}
-	if small.Len() > maxAvatarSize {
-		s.fail(w, r, errf(400, "bad_photo", "Не удалось подготовить миниатюру"))
+		s.fail(w, r, err)
 		return
 	}
 	if err = os.MkdirAll(filepath.Join(s.cfg.DataDir, "avatars"), 0700); err != nil {
@@ -118,11 +133,11 @@ func (s *Server) handleUploadPhoto(w http.ResponseWriter, r *http.Request, a *au
 		return
 	}
 	id := newUUID()
-	if err = os.WriteFile(s.photoPath(id), data, 0600); err != nil {
+	if err = os.WriteFile(s.photoPath(id), clean, 0600); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	if err = os.WriteFile(s.avatarPath(id), small.Bytes(), 0600); err != nil {
+	if err = os.WriteFile(s.avatarPath(id), small, 0600); err != nil {
 		os.Remove(s.photoPath(id))
 		s.fail(w, r, err)
 		return

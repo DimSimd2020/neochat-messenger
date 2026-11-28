@@ -12,7 +12,7 @@
 
 ## Android APK
 
-Тестовый APK: `C:\Users\ivan\Downloads\NeoChat-0.7.5.4-six-transitions-alpha.apk`.
+Тестовый APK: `<путь>/NeoChat-0.7.5.4-six-transitions-alpha.apk`.
 `versionName=0.7.5.4`, `versionCode=60`.
 `REQUEST_INSTALL_PACKAGES` отсутствует, `VIBRATE` сохранён. Доступ к alpha-каналу (для разрешённых тестеров) включён. Собственный установщик APK по-прежнему не запускается из NeoChat — обновление сохраняется в файлы Android для отдельной установки.
 

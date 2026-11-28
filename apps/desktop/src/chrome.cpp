@@ -104,6 +104,8 @@ private:
         QWidget *target = w;
         if (qobject_cast<QPlainTextEdit *>(w->parentWidget()) || qobject_cast<QTextEdit *>(w->parentWidget()))
             target = w->parentWidget();
+        if (target->property("neochatCustomMenu").toBool())
+            return false;
         auto *line = qobject_cast<QLineEdit *>(target);
         auto *plain = qobject_cast<QPlainTextEdit *>(target);
         auto *rich = qobject_cast<QTextEdit *>(target);

@@ -141,8 +141,13 @@ impl FileMeta {
         let ttl_ms = self.ttl_ms.filter(|v| media && (1000..=86_400_000).contains(v));
         let once = self.once.filter(|v| *v && media && ttl_ms.is_none());
         let wave = self.wave.clone().filter(|w| kind.as_deref() == Some("voice") && w.len() <= MAX_WAVE_B64 && unb64(w).is_ok());
+        let id = if self.id.contains("..") || self.id.chars().any(|c| matches!(c, '/' | '\\' | '?' | '#') || c.is_control()) {
+            String::new()
+        } else {
+            self.id.clone()
+        };
         let thumb = if once == Some(true) || ttl_ms.is_some() { None } else { self.thumb.clone() };
-        FileMeta { name: files::safe_name(&self.name), kind, wave, thumb, spoiler, once, ttl_ms, opened_at: None, expires_at: None,
+        FileMeta { id, name: files::safe_name(&self.name), kind, wave, thumb, spoiler, once, ttl_ms, opened_at: None, expires_at: None,
             viewed: None, shown: None, shot: None, ..self.clone() }
     }
 
@@ -338,13 +343,10 @@ impl Inner {
         let conv = s(p, "conversation_id")?;
         let src = PathBuf::from(s(p, "path")?);
         self.check_can_send(conv)?;
-        if self.conversation_json(conv)?["can_media"] == false {
+        let conv_info = self.conversation_json(conv)?;
+        if conv_info["can_media"] == false {
             return Err(Error::Invalid("Отправлять файлы здесь могут только админы".into()));
         }
-        let name = files::safe_name(p["name"].as_str().map(str::to_string).unwrap_or_else(|| src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).as_str());
-        let mut pl = self.new_payload(conv, "file")?;
-        let enc_path = self.data_dir.join("outgoing").join(format!("{}.enc", pl.mid));
-        let enc = files::encrypt_file(&src, &enc_path)?;
         let mime = p["mime"].as_str().unwrap_or("application/octet-stream").to_string();
         let kind = match p["kind"].as_str() {
             Some("voice") if mime.starts_with("audio/") => Some("voice".to_string()),
@@ -361,9 +363,13 @@ impl Inner {
         let once = (p["once"] == true && timer.is_none() && media).then_some(true);
         // A channel has hundreds of readers: a view-once file there would tell every subscriber
         // about every view, and "one time" would mean nothing. Spoilers stay allowed.
-        if (once == Some(true) || timer.is_some()) && self.conversation_json(conv)?["kind"] == "channel" {
+        if (once == Some(true) || timer.is_some()) && conv_info["kind"] == "channel" {
             return Err(Error::Invalid("Самоудаляющиеся фото и видео в каналах не отправляются".into()));
         }
+        let name = files::safe_name(p["name"].as_str().map(str::to_string).unwrap_or_else(|| src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).as_str());
+        let mut pl = self.new_payload(conv, "file")?;
+        let enc_path = self.data_dir.join("outgoing").join(format!("{}.enc", pl.mid));
+        let enc = files::encrypt_file(&src, &enc_path)?;
         let thumb = p["thumb"].as_str().filter(|t| !t.is_empty() && t.len() <= MAX_THUMB_B64).map(str::to_string).filter(|_| once != Some(true) && timer.is_none());
         pl.file = Some(FileMeta {
             id: String::new(),
@@ -403,12 +409,23 @@ impl Inner {
 
     pub fn retry_message(&self, p: &Value) -> Result<Value> {
         let id = s(p, "message_id")?;
-        let n = self.db().conn.execute("UPDATE outbox SET next_at=0, attempts=0, request=NULL WHERE id=?1", [id])?;
-        if n == 0 {
-            return Err(Error::Invalid("Сообщение уже отправлено".into()));
-        }
-        self.db().conn.execute("UPDATE messages SET status='queued', error=NULL WHERE id=?1", [id])?;
-        self.emit(json!({"type": "messages_changed", "conversation_id": self.message_conv(id)?}));
+        let conv = {
+            let mut db = self.db();
+            let tx = db.conn.transaction()?;
+            let status: Option<String> = tx.query_row("SELECT status FROM messages WHERE id=?1", [id], |r| r.get(0)).optional()?;
+            let n = tx.execute(
+                "UPDATE outbox SET next_at=0, attempts=0, request=CASE WHEN ?2='failed' THEN NULL ELSE request END WHERE id=?1",
+                params![id, status.as_deref().unwrap_or("")],
+            )?;
+            if n == 0 {
+                return Err(Error::Invalid("Сообщение уже отправлено".into()));
+            }
+            tx.execute("UPDATE messages SET status='queued', error=NULL WHERE id=?1", [id])?;
+            let conv: String = tx.query_row("SELECT conversation_id FROM messages WHERE id=?1", [id], |r| r.get(0))?;
+            tx.commit()?;
+            conv
+        };
+        self.emit(json!({"type": "messages_changed", "conversation_id": conv}));
         self.wake();
         Ok(Value::Null)
     }
@@ -480,7 +497,8 @@ impl Inner {
             return Ok(());
         }
         if let (Some(path), None) = (&att_path, &att_id) {
-            att_id = Some(self.upload_attachment(id, Path::new(path))?);
+            let burnable = payload.file.as_ref().is_some_and(FileMeta::is_ephemeral);
+            att_id = Some(self.upload_attachment(id, Path::new(path), burnable)?);
         }
         if let (Some(f), Some(aid)) = (payload.file.as_mut(), &att_id) {
             f.id = aid.clone();
@@ -530,10 +548,10 @@ impl Inner {
         Err(Error::Api { status: 503, code: "membership_unstable".into(), message: "Обновляем состав группы".into(), retry_after_ms: Some(2000), details: None })
     }
 
-    fn upload_attachment(&self, id: &str, path: &Path) -> Result<String> {
+    fn upload_attachment(&self, id: &str, path: &Path, burnable: bool) -> Result<String> {
         let size = std::fs::metadata(path)?.len();
         let sha = files::sha256_file(path)?;
-        let res = self.authed("POST", "/v1/attachments", Some(&json!({"size": size, "sha256": b64(&sha)})))?;
+        let res = self.authed("POST", "/v1/attachments", Some(&json!({"size": size, "sha256": b64(&sha), "burnable": burnable})))?;
         let aid = s(&res, "attachment_id")?.to_string();
         let token = self.access_token()?;
         self.api()?.upload(&format!("/v1/attachments/{aid}/content"), &token, path)?;
@@ -551,8 +569,9 @@ impl Inner {
         // A cached device that left its owner's verified roster (revoked, account recovered) means the list is stale.
         let stale = cached.is_empty()
             || cached.iter().any(|r| {
+                let u = r["user_id"].as_str().unwrap_or_default();
                 let d = r["device_id"].as_str().unwrap_or_default();
-                !self.db().conn.query_row("SELECT EXISTS(SELECT 1 FROM known_devices WHERE device_id=?1)", [d], |x| x.get::<_, bool>(0)).unwrap_or(false)
+                !self.db().conn.query_row("SELECT EXISTS(SELECT 1 FROM known_devices WHERE user_id=?1 AND device_id=?2)", [u, d], |x| x.get::<_, bool>(0)).unwrap_or(false)
             });
         if stale {
             self.fetch_conversation(conv)?;
@@ -602,7 +621,6 @@ impl Inner {
         let tx = db.conn.transaction()?;
         // Two views of the same transaction: libsignal wants separate session and identity stores.
         let mut sessions = SignalStore::new(&tx)?;
-        let mut idstore = SignalStore::new(&tx)?;
         let mut rng = rand::rng();
         for (user, b) in &bundles {
             let dev = s(b, "device_id")?;
@@ -614,11 +632,14 @@ impl Inner {
             if known.as_deref() != Some(&bundle.identity_key()?.serialize()[..]) {
                 return Err(Error::Crypto("Ключ устройства собеседника не совпадает с подписанным списком".into()));
             }
+            let mut idstore = SignalStore::for_user(&tx, user)?;
             block_on(process_prekey_bundle(&address(dev), &local, &mut sessions, &mut idstore, &bundle, SystemTime::now(), &mut rng))?;
         }
         let mut out = Vec::with_capacity(recipients.len());
         for r in &recipients {
+            let user = s(r, "user_id")?;
             let dev = s(r, "device_id")?;
+            let mut idstore = SignalStore::for_user(&tx, user)?;
             let ct = block_on(message_encrypt(&plaintext, &address(dev), &local, &mut sessions, &mut idstore, SystemTime::now(), &mut rng))?;
             let mut wire = vec![ct.message_type() as u8];
             wire.extend_from_slice(ct.serialize());
@@ -635,7 +656,6 @@ impl Inner {
         }))?;
         tx.execute("UPDATE outbox SET request=?2 WHERE id=?1", params![payload.mid, req])?;
         drop(sessions);
-        drop(idstore);
         tx.commit()?;
         Ok(req)
     }
@@ -897,6 +917,9 @@ impl Inner {
     pub(crate) fn open_media(&self, id: &str, meta: &FileMeta, notify_chat: bool) -> Result<Value> {
         let enc = self.data_dir.join("files").join(format!("{id}.enc"));
         if !enc.exists() {
+            if Uuid::parse_str(&meta.id).is_err() {
+                return Err(Error::Invalid("Некорректный идентификатор вложения".into()));
+            }
             let tmp = self.data_dir.join("tmp").join(format!("{id}.part"));
             let token = self.access_token()?;
             let res = self.api()?.download(&format!("/v1/attachments/{}/content", meta.id), &token, &tmp, meta.ciphertext_size.max(1) + 64);
@@ -1060,7 +1083,8 @@ impl Inner {
     }
 
     fn consume_media(&self, id: &str, conv: &str, timed: bool, kind: Option<&str>) -> Result<bool> {
-        let receipt = kind.map(|kind| -> Result<Payload> {
+        let is_channel = self.rights(conv).map(|r| r.kind == "channel").unwrap_or(false);
+        let receipt = kind.filter(|_| !is_channel).map(|kind| -> Result<Payload> {
             let mut receipt = self.new_payload(conv, "receipt")?;
             receipt.receipt = Some(Receipt { kind: kind.into(), ids: vec![id.to_string()] });
             Ok(receipt)
@@ -1071,10 +1095,10 @@ impl Inner {
             if !Self::remove_ephemeral(&tx, id, conv, timed)? {
                 return Ok(false);
             }
-            if let (Some(receipt), Some(kind)) = (receipt, kind) {
+            if let (Some(receipt), Some(kind)) = (&receipt, kind) {
                 tx.execute(
                     "INSERT INTO outbox(id, conversation_id, payload, visible, created_at) VALUES (?1, ?2, ?3, 0, ?4)",
-                    params![receipt.mid, conv, serde_json::to_vec(&receipt)?, now_ms()],
+                    params![receipt.mid, conv, serde_json::to_vec(receipt)?, now_ms()],
                 )?;
                 tx.execute(
                     "INSERT OR IGNORE INTO receipts(message_id, user_id, kind, at) VALUES (?1, ?2, ?3, ?4)",
@@ -1084,7 +1108,7 @@ impl Inner {
             tx.commit()?;
         }
         self.cleanup_consumed_media(id);
-        if kind.is_some() {
+        if receipt.is_some() {
             self.wake();
         }
         self.emit(json!({"type": "messages_changed", "conversation_id": conv}));
@@ -1153,6 +1177,9 @@ impl Inner {
             let Some((att, sender, members)) = row else { return Ok(()) };
             if att.is_empty() {
                 return Ok(());
+            }
+            if Uuid::parse_str(&att).is_err() {
+                return Err(Error::Invalid("Некорректный идентификатор вложения".into()));
             }
             let listed: Vec<String> = serde_json::from_str(&members).unwrap_or_default();
             let need = listed.iter().filter(|u| **u != sender).count() as i64;
@@ -1303,4 +1330,68 @@ mod tests {
         assert!(sanitized.once.is_none() && sanitized.ttl_ms.is_none());
     }
 
+    #[test]
+    fn file_meta_id_validation_and_retry_message_request_preservation() {
+        use super::*;
+        use crate::engine::Core;
+        use crate::store::kv_set;
+
+        let valid_id = Uuid::new_v4().to_string();
+        let mut clean = meta("image/jpeg", None);
+        clean.id = valid_id.clone();
+        assert_eq!(clean.sanitized().id, valid_id);
+        for bad in ["../secret", "a/b", r"a\b", "id?x=1", "id#frag"] {
+            let mut m = meta("image/jpeg", None);
+            m.id = bad.into();
+            assert_eq!(m.sanitized().id, "", "{bad}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("neochat-outbox-{}", Uuid::new_v4()));
+        let core = Core::open(&json!({"data_dir": dir, "db_key": "ab".repeat(32), "foreground": false}), Box::new(|_| {})).unwrap();
+        {
+            let db = core.inner.db();
+            kv_set(&db.conn, "user_id", b"me").unwrap();
+            kv_set(&db.conn, "device_id", b"dev").unwrap();
+            db.conn.execute("INSERT INTO conversations(id, kind, members) VALUES ('c1', 'direct', '[\"me\",\"peer\"]')", []).unwrap();
+            db.conn.execute(
+                "INSERT INTO messages(id, conversation_id, sender_user_id, outgoing, kind, body, status, sent_at)
+                 VALUES ('m-queued', 'c1', 'me', 1, 'text', 'hi', 'queued', 1),
+                        ('m-failed', 'c1', 'me', 1, 'text', 'hi2', 'failed', 2)",
+                [],
+            ).unwrap();
+            db.conn.execute(
+                "INSERT INTO outbox(id, conversation_id, payload, request, visible, next_at, attempts, created_at)
+                 VALUES ('m-queued', 'c1', x'7b7d', x'deadbeef', 1, 9999, 3, 1),
+                        ('m-failed', 'c1', x'7b7d', x'cafebabe', 1, ?1, 2, 2)",
+                [PAUSED],
+            ).unwrap();
+            db.conn.execute(
+                "INSERT INTO consumed_media(message_id, conversation_id, sender_user_id, attachment_id, timed)
+                 VALUES ('m-bad-att', 'c1', 'peer', '../evil', 0)",
+                [],
+            ).unwrap();
+            db.conn.execute(
+                "INSERT INTO receipts(message_id, user_id, kind, at) VALUES ('m-bad-att', 'me', 'viewed', 1)",
+                [],
+            ).unwrap();
+        }
+
+        let bad_meta = FileMeta { id: "../evil".into(), mime: "image/jpeg".into(), name: "a.jpg".into(), ..Default::default() };
+        assert!(core.inner.open_media("m-bad-att", &bad_meta, false).is_err());
+        assert!(core.inner.burn_if_all_seen("m-bad-att").is_err());
+
+        core.inner.retry_message(&json!({"message_id": "m-queued"})).unwrap();
+        let req_queued: Option<Vec<u8>> = core.inner.db().conn.query_row("SELECT request FROM outbox WHERE id='m-queued'", [], |r| r.get(0)).unwrap();
+        assert_eq!(req_queued.as_deref(), Some(&[0xde, 0xad, 0xbe, 0xef][..]));
+
+        core.inner.retry_message(&json!({"message_id": "m-failed"})).unwrap();
+        let (req_failed, next_at): (Option<Vec<u8>>, i64) = core.inner.db().conn.query_row("SELECT request, next_at FROM outbox WHERE id='m-failed'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let status_failed: String = core.inner.db().conn.query_row("SELECT status FROM messages WHERE id='m-failed'", [], |r| r.get(0)).unwrap();
+        assert_eq!(req_failed, None);
+        assert_eq!(next_at, 0);
+        assert_eq!(status_failed, "queued");
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

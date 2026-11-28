@@ -19,29 +19,42 @@ fn read(env: &mut JNIEnv, s: &JString) -> String {
 /// Throws IllegalStateException with the error JSON on failure.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_neochat_core_NativeCore_open<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, config: JString<'l>, listener: JObject<'l>) -> jlong {
-    let cfg = read(&mut env, &config);
-    let res = (|| -> crate::Result<Core> {
+    let res = catch_unwind(AssertUnwindSafe(|| -> crate::Result<Core> {
+        let cfg = read(&mut env, &config);
         let vm = env.get_java_vm().map_err(|_| crate::Error::Invalid("Не удалось подключить ядро".into()))?;
         let listener = env.new_global_ref(listener).map_err(|_| crate::Error::Invalid("Не удалось подключить ядро".into()))?;
         let cfg: Value = serde_json::from_str(&cfg)?;
         Core::open(
             &cfg,
             Box::new(move |s: &str| {
-                let Ok(mut env) = vm.attach_current_thread_as_daemon() else { return };
-                if let Ok(js) = env.new_string(s) {
-                    let _ = env.call_method(listener.as_obj(), "onEvent", "(Ljava/lang/String;)V", &[JValue::Object(&js)]);
-                    let _ = env.delete_local_ref(js);
-                }
-                if env.exception_check().unwrap_or(false) {
-                    let _ = env.exception_clear();
-                }
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let Ok(mut env) = vm.attach_current_thread_as_daemon() else { return };
+                    if let Ok(js) = env.new_string(s) {
+                        let _ = env.call_method(listener.as_obj(), "onEvent", "(Ljava/lang/String;)V", &[JValue::Object(&js)]);
+                        let _ = env.delete_local_ref(js);
+                    }
+                    if env.exception_check().unwrap_or(false) {
+                        let _ = env.exception_clear();
+                    }
+                }));
             }),
         )
-    })();
+    }));
     match res {
-        Ok(core) => Box::into_raw(Box::new(core)) as jlong,
-        Err(e) => {
-            let _ = env.throw_new("java/lang/IllegalStateException", json!({"error": e.to_json()}).to_string());
+        Ok(Ok(core)) => Box::into_raw(Box::new(core)) as jlong,
+        Ok(Err(e)) => {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let _ = env.throw_new("java/lang/IllegalStateException", json!({"error": e.to_json()}).to_string());
+            }));
+            0
+        }
+        Err(_) => {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let _ = env.throw_new(
+                    "java/lang/IllegalStateException",
+                    json!({"error": {"code": "internal", "message": "Внутренняя ошибка"}}).to_string(),
+                );
+            }));
             0
         }
     }
@@ -57,8 +70,12 @@ pub extern "system" fn Java_app_neochat_core_NativeCore_call<'l>(mut env: JNIEnv
     } else {
         let core = unsafe { &*(handle as *const Core) };
         catch_unwind(AssertUnwindSafe(|| {
-            let p: Value = if params.is_empty() { Value::Null } else { serde_json::from_str(&params).unwrap_or(Value::Null) };
-            wrap(core.call(&method, &p))
+            let p: crate::Result<Value> = if params.is_empty() {
+                Ok(Value::Null)
+            } else {
+                serde_json::from_str(&params).map_err(|_| crate::Error::Invalid("Некорректные параметры запроса".into()))
+            };
+            wrap(p.and_then(|p| core.call(&method, &p)))
         }))
         .unwrap_or_else(|_| json!({"error": {"code": "internal", "message": "Внутренняя ошибка"}}).to_string())
     };
@@ -68,6 +85,8 @@ pub extern "system" fn Java_app_neochat_core_NativeCore_call<'l>(mut env: JNIEnv
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_neochat_core_NativeCore_close<'l>(_env: JNIEnv<'l>, _c: JClass<'l>, handle: jlong) {
     if handle != 0 {
-        drop(unsafe { Box::from_raw(handle as *mut Core) });
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(handle as *mut Core) });
+        }));
     }
 }

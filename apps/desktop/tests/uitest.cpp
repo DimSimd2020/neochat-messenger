@@ -292,6 +292,7 @@ void UiTest::initTestCase()
     QVERIFY(!qtRu.translate("QLineEdit", "&Copy").isEmpty());
     m_server = qEnvironmentVariable("NEOCHAT_E2E_SERVER");
     // The onboarding form has no server field; point it at the test server.
+    Core::setAllowTestServer(true);
     qputenv("NEOCHAT_SERVER", m_server.toUtf8());
     m_shots = qEnvironmentVariable("NEOCHAT_SHOTS", m_dir.path() + "/shots");
     if (m_server.isEmpty())

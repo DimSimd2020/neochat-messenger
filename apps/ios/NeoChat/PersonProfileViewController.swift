@@ -23,9 +23,13 @@ class PersonProfileViewController: UIViewController, PHPickerViewControllerDeleg
     private let tabKeys = ["media", "files", "links", "groups", "privacy"]
     private let tabs = LensTabBar(items: ["Медиа", "Файлы", "Ссылки", "Группы", "Конфиденциальность"].map { (title: $0, icon: "") }, textOnly: true, equalWidth: false)
     private var tabIndex = 0
+    private var coreObserver: NSObjectProtocol?
+    private var copyBlocked = false
+    private var screenshotBlocked = false
 
     init(userId: String? = nil) { self.userId = userId; super.init(nibName: nil, bundle: nil); hidesBottomBarWhenPushed = userId != nil }
     required init?(coder: NSCoder) { fatalError() }
+    deinit { if let coreObserver { NotificationCenter.default.removeObserver(coreObserver) } }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -82,8 +86,9 @@ class PersonProfileViewController: UIViewController, PHPickerViewControllerDeleg
             details.widthAnchor.constraint(equalTo: stack.widthAnchor), tabScroll.widthAnchor.constraint(equalTo: stack.widthAnchor), content.widthAnchor.constraint(equalTo: stack.widthAnchor),
             name.widthAnchor.constraint(equalTo: stack.widthAnchor), subtitle.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
-        NotificationCenter.default.addObserver(forName: .coreEvent, object: nil, queue: .main) { [weak self] n in
-            if ["account_changed","contacts_changed","identity_changed"].contains((n.userInfo as? JSON)?.str("type") ?? "") { self?.reload() }
+        coreObserver = NotificationCenter.default.addObserver(forName: .coreEvent, object: nil, queue: .main) { [weak self] n in
+            let type = (n.userInfo as? JSON)?.str("type") ?? ""
+            if ["account_changed","contacts_changed","identity_changed","conversations_changed"].contains(type) { self?.reload() }
         }
         reload()
     }
@@ -157,7 +162,23 @@ class PersonProfileViewController: UIViewController, PHPickerViewControllerDeleg
             if own { card.addArrangedSubview(self.info("Оформление", "Цвет имени и шапка профиля") { [weak self] in self?.presentSheet(ProfileStyleViewController(profile: p)) }) }
             if !own { card.addArrangedSubview(self.info("Заметки · видны только вам", p.str("note").isEmpty ? "Добавить заметку" : p.str("note")) { [weak self] in self?.editNote() }) }
             self.details.addArrangedSubview(card)
-            self.select(self.category, animated:false)
+            let convId = p.str("conversation_id")
+            if !own && !convId.isEmpty {
+                Core.shared.call("get_conversation", ["conversation_id": convId]) { [weak self] cr in
+                    guard let self, case .success(let cv) = cr, let c = cv as? JSON else { return }
+                    let cp = c.obj("copy_protection")
+                    self.copyBlocked = cp?.obj("copy")?.bool("blocked") == true
+                    self.screenshotBlocked = cp?.obj("screenshot")?.bool("blocked") == true
+                    if (self.copyBlocked || self.screenshotBlocked), self.presentedViewController is PhotoGalleryController {
+                        self.dismiss(animated: false)
+                    }
+                    self.select(self.category, animated: false)
+                }
+            } else {
+                self.copyBlocked = false
+                self.screenshotBlocked = false
+                self.select(self.category, animated: false)
+            }
         }
     }
 
@@ -236,11 +257,33 @@ class PersonProfileViewController: UIViewController, PHPickerViewControllerDeleg
                     let row = UIStackView(); row.spacing = 4; row.distribution = .fillEqually
                     for i in start..<min(start+3,self.items.count) {
                         let m = self.items[i]
+                        let spoiler = isSpoiler(m)
                         let tile = UIImageView(image:Photos.thumb(m)); tile.contentMode = .scaleAspectFill; tile.clipsToBounds = true; tile.layer.cornerRadius = 12
                         tile.backgroundColor = Theme.glass
                         tile.heightAnchor.constraint(equalTo:tile.widthAnchor).isActive = true
-                        tile.isUserInteractionEnabled = true; tile.accessibilityLabel = "Открыть фото"; tile.accessibilityTraits = .button
-                        tile.addGestureRecognizer(TapGesture { [weak self] in guard let self else { return }; self.present(PhotoGalleryController(photos:self.items,start:i),animated:!Theme.reducedMotion) })
+                        if spoiler {
+                            let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+                            blur.frame = tile.bounds
+                            blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                            blur.isUserInteractionEnabled = false
+                            tile.addSubview(blur)
+                        }
+                        tile.isUserInteractionEnabled = true; tile.accessibilityLabel = spoiler ? "Скрытое фото" : "Открыть фото"; tile.accessibilityTraits = .button
+                        tile.addGestureRecognizer(TapGesture { [weak self] in
+                            guard let self else { return }
+                            if self.copyBlocked || self.screenshotBlocked {
+                                self.toast("Просмотр ограничен настройками беседы")
+                                return
+                            }
+                            if spoiler {
+                                Core.shared.call("media_shown", ["message_id": m.str("id")]) { _ in }
+                                self.present(PhotoGalleryController(photos: [m], start: 0), animated: !Theme.reducedMotion)
+                            } else {
+                                let visible = self.items.filter { !isSpoiler($0) }
+                                let at = visible.firstIndex { $0.str("id") == m.str("id") } ?? 0
+                                self.present(PhotoGalleryController(photos: visible.isEmpty ? [m] : visible, start: at), animated: !Theme.reducedMotion)
+                            }
+                        })
                         row.addArrangedSubview(tile)
                     }
                     for _ in (min(start+3,self.items.count)-start)..<3 { row.addArrangedSubview(UIView()) }
@@ -251,8 +294,13 @@ class PersonProfileViewController: UIViewController, PHPickerViewControllerDeleg
                     let title = self.category == "links" ? (links(m).first ?? m.str("text")) : (m.obj("file")?.str("name") ?? "Файл")
                     self.content.addArrangedSubview(self.button(title,self.category == "links" ? "link" : "doc") { [weak self] in
                         guard let self else { return }
-                        if self.category == "links", let url = URL(string:title), ["http","https"].contains(url.scheme ?? "") { UIApplication.shared.open(url) }
-                        else { Core.shared.call("download_file",["message_id":m.str("id")]) { r in
+                        if self.category == "links", let url = URL(string:title), ["http","https"].contains(url.scheme?.lowercased() ?? "") { UIApplication.shared.open(url) }
+                        else {
+                            if self.copyBlocked || self.screenshotBlocked {
+                                self.toast("Копирование запрещено в этом чате")
+                                return
+                            }
+                            Core.shared.call("download_file",["message_id":m.str("id"),"external":true]) { r in
                             guard case .success(let v) = r, let path = (v as? JSON)?.str("path") else { if case .failure(let e) = r { self.toast(e.message) }; return }
                             let share = UIActivityViewController(activityItems:[URL(fileURLWithPath:path)],applicationActivities:nil); share.popoverPresentationController?.sourceView = self.content; self.present(share,animated:!Theme.reducedMotion)
                         } }

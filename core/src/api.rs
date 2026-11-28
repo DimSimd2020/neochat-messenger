@@ -85,7 +85,12 @@ impl Api {
         let resp = self.agent.get(&format!("{}{}", self.base, path)).header(header.0, header.1).call();
         let mut resp = resp.map_err(|e| Error::Network(e.to_string()))?;
         let status = resp.status().as_u16();
-        let text = resp.body_mut().read_to_string().map_err(|e| Error::Network(e.to_string()))?;
+        let text = resp
+            .body_mut()
+            .with_config()
+            .limit(4 << 20)
+            .read_to_string()
+            .map_err(|e| Error::Network(e.to_string()))?;
         if status >= 400 {
             return Err(api_error(status, &text));
         }

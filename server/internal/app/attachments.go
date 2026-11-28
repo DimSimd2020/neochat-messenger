@@ -36,14 +36,19 @@ func (s *Server) objectPath(id string) string {
 
 func (s *Server) handleReserveAttachment(w http.ResponseWriter, r *http.Request, a *authCtx) {
 	var req struct {
-		Size   int64  `json:"size"`
-		SHA256 []byte `json:"sha256"`
+		Size     int64  `json:"size"`
+		SHA256   []byte `json:"sha256"`
+		Burnable *bool  `json:"burnable,omitempty"`
 	}
 	if err := readJSON(w, r, 1<<10, &req); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	if req.Size <= 0 || req.Size > maxCiphertextSize || len(req.SHA256) != sha256.Size {
+	if req.Size <= 0 || len(req.SHA256) != sha256.Size {
+		s.fail(w, r, errBadRequest)
+		return
+	}
+	if req.Size > maxCiphertextSize {
 		s.fail(w, r, errf(413, "too_large", "Файл больше 50 МиБ"))
 		return
 	}
@@ -66,8 +71,8 @@ func (s *Server) handleReserveAttachment(w http.ResponseWriter, r *http.Request,
 		if stored+req.Size > storedQuota {
 			return errf(413, "storage_quota", "Достигнут лимит хранения файлов")
 		}
-		_, err = tx.Exec(r.Context(), `INSERT INTO attachments(id, owner_device_id, size, sha256, state, expires_at) VALUES ($1,$2,$3,$4,'reserved', now() + interval '24 hours')`,
-			id, a.DeviceID, req.Size, req.SHA256)
+		_, err = tx.Exec(r.Context(), `INSERT INTO attachments(id, owner_device_id, size, sha256, state, burnable, expires_at) VALUES ($1,$2,$3,$4,'reserved',$5, now() + interval '24 hours')`,
+			id, a.DeviceID, req.Size, req.SHA256, req.Burnable)
 		return err
 	})
 	if err != nil {
@@ -173,11 +178,14 @@ func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request
 func (s *Server) handleBurnAttachment(w http.ResponseWriter, r *http.Request, a *authCtx) {
 	id := r.PathValue("id")
 	var state string
-	err := s.db.QueryRow(r.Context(), `SELECT at.state FROM attachments at
+	var burnable *bool
+	var convKind *string
+	err := s.db.QueryRow(r.Context(), `SELECT at.state, at.burnable, c.kind FROM attachments at
 		LEFT JOIN messages m ON m.id=at.message_id
+		LEFT JOIN conversations c ON c.id=m.conversation_id
 		WHERE at.id=$1 AND at.state IN ('ready','attached','burned') AND (`+attachmentAccess+`) AND
 			(at.owner_device_id=$2 OR at.downloaded_at IS NOT NULL)`,
-		nullUUID(id), a.DeviceID, a.UserID).Scan(&state)
+		nullUUID(id), a.DeviceID, a.UserID).Scan(&state, &burnable, &convKind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		s.fail(w, r, errNotFound)
 		return
@@ -186,8 +194,12 @@ func (s *Server) handleBurnAttachment(w http.ResponseWriter, r *http.Request, a 
 		s.fail(w, r, err)
 		return
 	}
+	if (convKind != nil && *convKind == "channel") || (burnable != nil && !*burnable) {
+		s.fail(w, r, errForbidden)
+		return
+	}
 	if state != "burned" {
-		if _, err := s.db.Exec(r.Context(), `UPDATE attachments SET state='burned', expires_at=now() WHERE id=$1`, nullUUID(id)); err != nil {
+		if _, err := s.db.Exec(r.Context(), `UPDATE attachments SET state='burned' WHERE id=$1`, nullUUID(id)); err != nil {
 			s.fail(w, r, err)
 			return
 		}
@@ -222,6 +234,8 @@ func (s *Server) cleanupOnce(ctx context.Context) {
 	}
 	for _, q := range []string{
 		`DELETE FROM email_links WHERE expires_at < now() - interval '1 day'`,
+		`DELETE FROM password_resets WHERE expires_at < now() - interval '1 day'`,
+		`DELETE FROM login_codes WHERE expires_at < now()`,
 		`DELETE FROM device_events WHERE created_at < now() - interval '30 days'`,
 		`DELETE FROM messages WHERE accepted_at < now() - interval '30 days'`,
 		`DELETE FROM device_links WHERE expires_at < now() - interval '1 hour'`,

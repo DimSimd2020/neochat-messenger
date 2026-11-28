@@ -208,14 +208,52 @@ int profileTabIndex(const QString &key) {
 class ProfileContent : public QWidget {
 public:
     DialogHost host;
-    QString uid, kind;
+    QString uid, convId, kind;
     QJsonObject profile;
     QJsonArray items;
     QVBoxLayout *column;
     int generation=0;
     int tabIndex=0;
     int slide=0;
-    ProfileContent(const DialogHost &h,QJsonObject p) : host(h),uid(p.value("user_id").toString()),profile(p) { column=new QVBoxLayout(this);column->setContentsMargins(0,0,0,0); }
+    bool copyBlocked=false;
+    bool screenshotBlocked=false;
+    ProfileContent(const DialogHost &h,QJsonObject p)
+        : host(h),uid(p.value("user_id").toString()),convId(p.value("conversation_id").toString()),profile(p)
+    {
+        column=new QVBoxLayout(this);column->setContentsMargins(0,0,0,0);
+        refreshProtection();
+        QObject::connect(Core::instance(),&Core::event,this,[this](const QJsonObject &ev) {
+            if (ev.value("type").toString() != QLatin1String("conversations_changed"))
+                return;
+            refreshProtection();
+            if (kind == QLatin1String("media") || kind == QLatin1String("files") || kind == QLatin1String("links"))
+                build(kind);
+        });
+    }
+    void refreshProtection() {
+        auto applyConv = [this](const QJsonObject &c) {
+            const QJsonObject cp = c.value("copy_protection").toObject();
+            copyBlocked = cp.value("copy").toObject().value("blocked").toBool();
+            screenshotBlocked = cp.value("screenshot").toObject().value("blocked").toBool();
+            if (copyBlocked || screenshotBlocked)
+                closeMediaViewers(window());
+        };
+        if (convId.isEmpty()) {
+            Core::instance()->call("user_profile", uid.isEmpty() ? QJsonObject{} : QJsonObject{{"user_id", uid}}, this, [this](const QJsonValue &v, const CoreError &e) {
+                if (!e.ok()) return;
+                const QString nextConv = v.toObject().value("conversation_id").toString();
+                if (!nextConv.isEmpty()) {
+                    convId = nextConv;
+                    refreshProtection();
+                }
+            });
+            return;
+        }
+        Core::instance()->call("get_conversation", {{"conversation_id", convId}}, this, [applyConv](const QJsonValue &v, const CoreError &e) {
+            if (e.ok())
+                applyConv(v.toObject());
+        });
+    }
     void select(const QString &key) {
         const int next = profileTabIndex(key);
         slide = next == tabIndex ? 0 : (next > tabIndex ? 1 : -1);
@@ -265,13 +303,40 @@ public:
                 const auto m=items[i].toObject();
                 if(kind=="media") {
                     auto *b=new MediaTile(ImageCache::instance()->poster(m));grid->add(b);
-                    QObject::connect(b,&QAbstractButton::clicked,this,[=]{Core::instance()->call("download_file",{{"message_id",m.value("id")}},this,[=](const QJsonValue &r,const CoreError &err){if(!err.ok())host.toast(err.message);else {const QString path=r.toObject().value("path").toString();if(m.value("file").toObject().value("video").toBool())showVideoFile(window(),path,m.value("file").toObject().value("name").toString());else if(!showPhotoFile(window(),path))host.toast(QStringLiteral("Не удалось открыть фото"));}});});
+                    QObject::connect(b,&QAbstractButton::clicked,this,[=]{
+                        if (copyBlocked || screenshotBlocked) return;
+                        Core::instance()->call("download_file",{{"message_id",m.value("id")}},this,[=](const QJsonValue &r,const CoreError &err){
+                            if(!err.ok())host.toast(err.message);
+                            else if (!copyBlocked && !screenshotBlocked) {
+                                const QString path=r.toObject().value("path").toString();
+                                if(m.value("file").toObject().value("video").toBool())showVideoFile(window(),path,m.value("file").toObject().value("name").toString());
+                                else if(!showPhotoFile(window(),path))host.toast(QStringLiteral("Не удалось открыть фото"));
+                            }
+                        });
+                    });
                 } else {
                     QString text=m.value("file").toObject().value("name").toString(); QString url;
                     if(kind=="links")for(const auto &span:m.value("spans").toArray()){url=span.toObject().value("link").toString();if(!url.isEmpty())break;}
                     if(kind=="links")text=url;
                     auto *b=new ui::Button(text,ui::Button::Secondary);column->addWidget(b);
-                    QObject::connect(b,&QAbstractButton::clicked,this,[=]{if(!url.isEmpty())QDesktopServices::openUrl(QUrl(url));else Core::instance()->call("download_file",{{"message_id",m.value("id")}},this,[=](const QJsonValue &r,const CoreError &err){if(!err.ok())host.toast(err.message);else {const QString path=r.toObject().value("path").toString();if(m.value("file").toObject().value("video").toBool())showVideoFile(window(),path,m.value("file").toObject().value("name").toString());else QDesktopServices::openUrl(QUrl::fromLocalFile(path));}});});
+                    QObject::connect(b,&QAbstractButton::clicked,this,[=]{
+                        if(!url.isEmpty()) {
+                            const QUrl parsed(url);
+                            if (parsed.scheme().compare(QLatin1String("http"), Qt::CaseInsensitive) == 0 ||
+                                parsed.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) == 0)
+                                QDesktopServices::openUrl(parsed);
+                        } else {
+                            if (copyBlocked || screenshotBlocked) return;
+                            Core::instance()->call("download_file",{{"message_id",m.value("id")},{"external",true}},this,[=](const QJsonValue &r,const CoreError &err){
+                                if(!err.ok())host.toast(err.message);
+                                else if (!copyBlocked && !screenshotBlocked) {
+                                    const QString path=r.toObject().value("path").toString();
+                                    if(m.value("file").toObject().value("video").toBool())showVideoFile(window(),path,m.value("file").toObject().value("name").toString());
+                                    else openDownloadedAttachment(path, host.toast);
+                                }
+                            });
+                        }
+                    });
                 }
             }
             if(grid)column->addWidget(grid);

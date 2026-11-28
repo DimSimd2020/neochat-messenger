@@ -267,6 +267,12 @@ impl Roster {
         devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
         let mut out = ROSTER_DOMAIN.to_vec();
         let name = self.username.as_bytes();
+        if name.len() > 255 {
+            return Err(Error::Invalid("Слишком длинное имя пользователя".into()));
+        }
+        if self.account_key.len() != 33 {
+            return Err(Error::Crypto("Некорректный ключ аккаунта".into()));
+        }
         out.push(name.len() as u8);
         out.extend_from_slice(name);
         out.extend_from_slice(&self.epoch.to_be_bytes());
@@ -365,6 +371,9 @@ impl GroupState {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let members = sorted(&self.members);
         let admins = sorted(&self.admins);
+        if members.len() > u16::MAX as usize || admins.len() > u16::MAX as usize {
+            return Err(Error::Invalid("Слишком много участников группы".into()));
+        }
         let mut out = GROUP_DOMAIN_V2.to_vec();
         out.extend_from_slice(&uuid_bytes(&self.group_id)?);
         out.extend_from_slice(&self.revision.to_be_bytes());

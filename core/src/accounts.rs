@@ -48,7 +48,7 @@ impl Core {
         if !accounts.contains_key(&selected) {
             return Err(Error::Invalid("Не найден сохранённый аккаунт".into()));
         }
-        *active.lock().unwrap() = selected;
+        *active.lock().unwrap_or_else(|e| e.into_inner()) = selected;
         let core = Self { accounts: Mutex::new(accounts), active, config: config.clone(), callback, selection: Mutex::new(()) };
         core.selected_event();
         Ok(core)
@@ -66,7 +66,7 @@ impl Core {
         Account::open(&cfg, Box::new(move |event| {
             let Ok(mut ev) = serde_json::from_str::<Value>(event) else { return };
             ev["account_id"] = json!(id);
-            if *active.lock().unwrap() != id {
+            if *active.lock().unwrap_or_else(|e| e.into_inner()) != id {
                 if ev["type"] == "call" && ev["state"] == "incoming" {
                     ev["title"] = ev["peer_name"].clone();
                     ev["text"] = json!("Входящий звонок · переключитесь на аккаунт");
@@ -78,18 +78,18 @@ impl Core {
     }
 
     fn account(&self, id: &str) -> Result<Arc<Account>> {
-        self.accounts.lock().unwrap().get(id).cloned()
+        self.accounts.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
             .ok_or_else(|| Error::Invalid("Аккаунт не найден на этом устройстве".into()))
     }
 
     fn selected_event(&self) {
-        let id = self.active.lock().unwrap().clone();
+        let id = self.active.lock().unwrap_or_else(|e| e.into_inner()).clone();
         (self.callback)(&json!({"type": "account_selected", "account_id": id}).to_string());
     }
 
     fn select(&self, id: &str) -> Result<Value> {
         let account = self.account(id)?;
-        if self.accounts.lock().unwrap().iter().any(|(other, a)| other != id && a.inner.cur_call.lock().unwrap().is_some()) {
+        if self.accounts.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(other, a)| other != id && a.inner.cur_call.lock().unwrap_or_else(|e| e.into_inner()).is_some()) {
             return Err(Error::Invalid("Завершите звонок перед сменой аккаунта".into()));
         }
         {
@@ -100,7 +100,7 @@ impl Core {
             if id != "default" { tx.execute("UPDATE local_accounts SET selected=1 WHERE id=?1", [id])?; }
             tx.commit()?;
         }
-        *self.active.lock().unwrap() = id.into();
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = id.into();
         account.inner.wake();
         self.selected_event();
         let mut call = account.call("call_current", &Value::Null)?;
@@ -119,8 +119,8 @@ impl Core {
         let params = &input;
         match method {
             "list_accounts" => {
-                let active = self.active.lock().unwrap().clone();
-                let accounts = self.accounts.lock().unwrap().clone();
+                let active = self.active.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let mut rows = Vec::new();
                 for (id, account) in accounts {
                     let mut status = account.call("status", &Value::Null)?;
@@ -132,12 +132,12 @@ impl Core {
                 Ok(json!(rows))
             }
             "switch_account" => {
-                let _selection = self.selection.lock().unwrap();
+                let _selection = self.selection.lock().unwrap_or_else(|e| e.into_inner());
                 self.select(s(params, "account_id")?)
             }
             "add_account" => {
-                let _selection = self.selection.lock().unwrap();
-                let accounts = self.accounts.lock().unwrap().clone();
+                let _selection = self.selection.lock().unwrap_or_else(|e| e.into_inner());
+                let accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some((id, _)) = accounts.iter().find(|(_, a)| {
                     let db = a.inner.db();
                     kv_get_str(&db.conn, "user_id").ok().flatten().is_none()
@@ -146,16 +146,16 @@ impl Core {
                 }
                 let id = uuid::Uuid::new_v4().to_string();
                 let mut cfg = self.config.clone();
-                let current = self.account(&self.active.lock().unwrap().clone())?;
+                let current = self.account(&self.active.lock().unwrap_or_else(|e| e.into_inner()).clone())?;
                 cfg["foreground"] = json!(current.inner.foreground.load(std::sync::atomic::Ordering::SeqCst));
                 let account = Arc::new(Self::open_account(&cfg, &id, &self.active, &self.callback)?);
                 // Persist the registry before making the new slot visible.
                 self.account("default")?.inner.db().conn.execute("INSERT INTO local_accounts(id) VALUES (?1)", [&id])?;
-                self.accounts.lock().unwrap().insert(id.clone(), account);
+                self.accounts.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), account);
                 self.select(&id)
             }
             "set_foreground" | "set_background_connection" | "sync_now" | "set_push_token" => {
-                let accounts = self.accounts.lock().unwrap().clone();
+                let accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let mut result = Ok(Value::Null);
                 for account in accounts.values() {
                     if (method == "sync_now" || method == "set_push_token") && !account.inner.logged_in() { continue; }
@@ -166,7 +166,7 @@ impl Core {
             _ => {
                 // Native wrappers capture this ID when scheduling work, so an old
                 // queued send cannot use the newly selected account's identity.
-                let id = routed.unwrap_or_else(|| self.active.lock().unwrap().clone());
+                let id = routed.unwrap_or_else(|| self.active.lock().unwrap_or_else(|e| e.into_inner()).clone());
                 self.account(&id)?.call(method, params)
             }
         }

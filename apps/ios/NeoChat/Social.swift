@@ -549,7 +549,7 @@ enum AppLock {
 
     private static var window: UIWindow?
     private static var cover: UIWindow?
-    private static var backgroundAt: Date?
+    private static var backgroundAt: TimeInterval?
     private static var unlocked = false
     /// The system prompt itself sends the app to the inactive state; it must not lock again.
     private static var authenticating = false
@@ -618,13 +618,13 @@ enum AppLock {
     }
 
     static func backgrounded(_ scene: UIWindowScene) {
-        backgroundAt = Date()
+        backgroundAt = ProcessInfo.processInfo.systemUptime
         if lockApp && lockAfter == 0 { lock(scene) }
     }
 
     static func foreground(_ scene: UIWindowScene) {
         guard lockApp else { return }
-        let away = backgroundAt.map { Date().timeIntervalSince($0) } ?? .infinity
+        let away = backgroundAt.map { max(0, ProcessInfo.processInfo.systemUptime - $0) } ?? .infinity
         if !unlocked || away >= Double(lockAfter) { lock(scene) }
     }
 

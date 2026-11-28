@@ -15,6 +15,7 @@ enum Speech {
     }
 
     private static let rate = 16000
+    private static let maxSamples = rate * 60 * 30
     private static let chunkSeconds = 25
     private static let lock = NSLock()
 
@@ -105,17 +106,19 @@ enum Speech {
         reader.add(output)
         guard reader.startReading() else { return nil }
         var samples: [Float] = []
-        while let buffer = output.copyNextSampleBuffer() {
+        while samples.count < maxSamples, let buffer = output.copyNextSampleBuffer() {
             guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
-            let count = CMBlockBufferGetDataLength(block) / MemoryLayout<Float>.size
-            guard count > 0 else { continue }
+            let available = CMBlockBufferGetDataLength(block) / MemoryLayout<Float>.size
+            let count = min(available, maxSamples - samples.count)
+            guard count > 0 else { break }
             let at = samples.count
             samples.append(contentsOf: repeatElement(0, count: count))
             samples.withUnsafeMutableBytes { raw in
                 _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count * MemoryLayout<Float>.size, destination: raw.baseAddress! + at * MemoryLayout<Float>.size)
             }
         }
-        return reader.status == .completed && !samples.isEmpty ? samples : nil
+        if samples.count >= maxSamples { reader.cancelReading() }
+        return (reader.status == .completed || samples.count >= maxSamples) && !samples.isEmpty ? samples : nil
     }
 }
 

@@ -166,7 +166,7 @@ class OnboardingScreen(private val act: MainActivity, status: JSONObject, privat
         for (v in listOf(form, recovery)) v.visibility = if (v === p) View.VISIBLE else View.GONE
         // The recovery code must not end up in screenshots or the recents preview.
         if (p === recovery) act.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        else act.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else Prefs.applySecure(act)
     }
 
     private fun textLink(t: String) = ctx.label(t, 15f, 600, Theme.Role.ACCENT).apply {
@@ -310,7 +310,7 @@ class OnboardingScreen(private val act: MainActivity, status: JSONObject, privat
     }
 
     override fun onHidden() {
-        act.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        Prefs.applySecure(act)
     }
 
     private fun deviceName(): String {

@@ -6,9 +6,16 @@ import UserNotifications
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     static let refreshTask = "app.neochat.refresh"
+    var openError: String?
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        try? Core.shared.open()
+        do {
+            try Core.shared.open()
+        } catch let e as CoreError {
+            openError = e.message
+        } catch {
+            openError = "Не удалось открыть хранилище"
+        }
         UNUserNotificationCenter.current().delegate = self
         _ = CallManager.shared
         QuickReaction.start()
@@ -129,6 +136,7 @@ final class RootViewController: UIViewController {
     private var dismissedUpdate = ""
     private var lastUpdateCheck = Date.distantPast
     private var pendingConversation: String?
+    private var storageErrorView: UIView?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -308,6 +316,12 @@ final class RootViewController: UIViewController {
     }
 
     func start() {
+        if let err = (UIApplication.shared.delegate as? AppDelegate)?.openError, !Core.shared.isOpen {
+            showStorageError(err)
+            return
+        }
+        storageErrorView?.removeFromSuperview()
+        storageErrorView = nil
         Core.shared.call("status") { [weak self] r in
             guard let self else { return }
             switch r {
@@ -318,6 +332,43 @@ final class RootViewController: UIViewController {
                 self.toast(e.message)
             }
         }
+    }
+
+    private func showStorageError(_ message: String) {
+        storageErrorView?.removeFromSuperview()
+        let box = UIStackView()
+        box.axis = .vertical
+        box.spacing = 14
+        box.alignment = .center
+        box.translatesAutoresizingMaskIntoConstraints = false
+        let title = label("Хранилище недоступно", 20, .bold)
+        let body = label(message, 15, color: Theme.muted)
+        body.textAlignment = .center
+        let retry = PillButton("Повторить")
+        retry.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            do {
+                try Core.shared.open()
+                (UIApplication.shared.delegate as? AppDelegate)?.openError = nil
+                self.start()
+            } catch let e as CoreError {
+                self.showStorageError(e.message)
+            } catch {
+                self.showStorageError("Не удалось открыть хранилище")
+            }
+        }, for: .touchUpInside)
+        [title, body, retry].forEach(box.addArrangedSubview)
+        let host = UIView(frame: view.bounds)
+        host.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        host.backgroundColor = Theme.canvas
+        host.addSubview(box)
+        NSLayoutConstraint.activate([
+            box.centerYAnchor.constraint(equalTo: host.centerYAnchor),
+            box.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 28),
+            box.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -28),
+        ])
+        view.addSubview(host)
+        storageErrorView = host
     }
 
     func showMain() {

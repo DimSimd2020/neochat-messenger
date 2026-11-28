@@ -15,6 +15,10 @@
 #include <QStandardPaths>
 #include <QTranslator>
 
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
+
 namespace {
 
 // A start-up message in the app's own style (before the main window exists).
@@ -70,6 +74,9 @@ void notice(const QString &text, bool failure)
 
 int main(int argc, char *argv[])
 {
+#ifdef Q_OS_WIN
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+#endif
     QApplication::setHighDpiScaleFactorRoundingPolicy(Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
     QApplication app(argc, argv);
     Q_INIT_RESOURCE(resources);

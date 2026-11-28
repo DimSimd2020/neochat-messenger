@@ -25,6 +25,15 @@ targets:
       # Animated emoji sprite sheets shared with the other apps; copied into the bundle as a folder.
       - path: ../../assets/animated-emoji
         type: folder
+      - path: ../../LICENSE
+        type: file
+        buildPhase: resources
+      - path: ../../THIRD_PARTY_NOTICES.txt
+        type: file
+        buildPhase: resources
+      - path: ../../core/fonts/OFL-XITS.txt
+        type: file
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.neochat

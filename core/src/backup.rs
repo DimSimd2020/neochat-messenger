@@ -7,8 +7,7 @@
 //! read either envelope, but its password-wrapped copy allows offline password guesses.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::io::{BufReader, BufWriter, Read, Write};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit};
@@ -53,10 +52,10 @@ pub fn derive(username: &str, password: &str) -> Result<PasswordKeys> {
 }
 
 /// Separate keys for the identity blob and the history stream.
-pub fn subkey(backup: &[u8], label: &str) -> Result<[u8; 32]> {
-    let mut out = [0u8; 32];
+pub fn subkey(backup: &[u8], label: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let mut out = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(None, backup)
-        .expand(format!("neochat-{label}-v1").as_bytes(), &mut out)
+        .expand(format!("neochat-{label}-v1").as_bytes(), &mut out[..])
         .map_err(|_| Error::Crypto("Ошибка шифрования".into()))?;
     Ok(out)
 }
@@ -83,81 +82,95 @@ pub fn open(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 fn seal_keys(backup: &[u8; 32], account_identity: &[u8]) -> Result<Vec<u8>> {
-    seal(&subkey(backup, "keys")?, json!({"account_identity": b64(account_identity)}).to_string().as_bytes())
+    seal(&*subkey(backup, "keys")?, json!({"account_identity": b64(account_identity)}).to_string().as_bytes())
 }
 
 #[cfg(test)]
 fn open_keys(backup: &[u8; 32], blob: &[u8]) -> Result<Vec<u8>> {
-    let v: Value = serde_json::from_slice(&open(&subkey(backup, "keys")?, blob)?)?;
+    let v: Value = serde_json::from_slice(&open(&*subkey(backup, "keys")?, blob)?)?;
     crate::keys::unb64(v["account_identity"].as_str().unwrap_or_default())
 }
 
 pub struct KeyBundle {
     pub account_identity: Vec<u8>,
-    pub history_key: Option<[u8; 32]>,
+    pub history_key: Option<Zeroizing<[u8; 32]>>,
 }
 
 pub fn seal_key_bundle(backup: &[u8; 32], account_identity: &[u8], history_key: &[u8; 32]) -> Result<Vec<u8>> {
     seal(
-        &subkey(backup, "keys")?,
+        &*subkey(backup, "keys")?,
         json!({"account_identity": b64(account_identity), "history_key": b64(history_key)}).to_string().as_bytes(),
     )
 }
 
 /// Older password envelopes contain only the identity; their history key comes from the password.
 pub fn open_key_bundle(backup: &[u8; 32], blob: &[u8]) -> Result<KeyBundle> {
-    let v: Value = serde_json::from_slice(&open(&subkey(backup, "keys")?, blob)?)?;
+    let v: Value = serde_json::from_slice(&open(&*subkey(backup, "keys")?, blob)?)?;
     let account_identity = crate::keys::unb64(v["account_identity"].as_str().unwrap_or_default())?;
     let history_key = v["history_key"]
         .as_str()
         .map(crate::keys::unb64)
         .transpose()?
-        .map(|key| key.try_into().map_err(|_| Error::Crypto("Повреждён ключ копии переписки".into())))
+        .map(|key| {
+            let arr: [u8; 32] = key.try_into().map_err(|_| Error::Crypto("Повреждён ключ копии переписки".into()))?;
+            Ok::<_, Error>(Zeroizing::new(arr))
+        })
         .transpose()?;
     Ok(KeyBundle { account_identity, history_key })
 }
 
-fn recovery_backup_key(secret: &[u8; 32]) -> Result<[u8; 32]> {
-    let mut key = [0u8; 32];
+pub fn recovery_auth_token(secret: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+    let mut key = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(None, secret)
-        .expand(b"neochat-recovery-backup-v1", &mut key)
+        .expand(b"neochat-recovery-auth-v1", &mut key[..])
+        .map_err(|_| Error::Crypto("Ошибка шифрования".into()))?;
+    Ok(key)
+}
+
+fn recovery_backup_key(secret: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(None, secret)
+        .expand(b"neochat-recovery-backup-v1", &mut key[..])
         .map_err(|_| Error::Crypto("Ошибка шифрования".into()))?;
     Ok(key)
 }
 
 pub fn seal_recovery(secret: &[u8; 32], account_identity: &[u8], history_key: &[u8; 32]) -> Result<Vec<u8>> {
     let payload = json!({"account_identity": b64(account_identity), "history_key": b64(history_key)});
-    seal(&recovery_backup_key(secret)?, payload.to_string().as_bytes())
+    seal(&*recovery_backup_key(secret)?, payload.to_string().as_bytes())
 }
 
 pub fn open_recovery(secret: &[u8; 32], blob: &[u8]) -> Result<KeyBundle> {
-    let v: Value = serde_json::from_slice(&open(&recovery_backup_key(secret)?, blob)?)?;
+    let v: Value = serde_json::from_slice(&open(&*recovery_backup_key(secret)?, blob)?)?;
     let account_identity = crate::keys::unb64(v["account_identity"].as_str().unwrap_or_default())?;
     let history_key: [u8; 32] = crate::keys::unb64(v["history_key"].as_str().unwrap_or_default())?
         .try_into()
         .map_err(|_| Error::Crypto("Повреждён ключ копии переписки".into()))?;
-    Ok(KeyBundle { account_identity, history_key: Some(history_key) })
+    Ok(KeyBundle { account_identity, history_key: Some(Zeroizing::new(history_key)) })
 }
 
 impl Inner {
-    pub(crate) fn backup_key(&self) -> Result<Option<[u8; 32]>> {
-        Ok(kv_get(&self.db().conn, "backup_key")?.and_then(|k| k.try_into().ok()))
+    pub(crate) fn backup_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>> {
+        Ok(kv_get(&self.db().conn, "backup_key")?.and_then(|k| <[u8; 32]>::try_from(k).ok()).map(Zeroizing::new))
     }
 
     /// Runs maybe_upload_history on its own thread so a large upload never delays messages.
     pub fn spawn_history_upload(self: &std::sync::Arc<Self>) {
-        static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        struct RunningGuard(std::sync::Arc<Inner>);
+        impl Drop for RunningGuard {
+            fn drop(&mut self) {
+                self.0.history_running.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        if self.history_running.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        let guard = RunningGuard(self.clone());
         let me = self.clone();
-        let spawned = std::thread::Builder::new().name("neocore-history".into()).spawn(move || {
+        let _ = std::thread::Builder::new().name("neocore-history".into()).spawn(move || {
+            let _guard = guard;
             let _ = me.maybe_upload_history();
-            RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
         });
-        if spawned.is_err() {
-            RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
     }
 
     /// Uploads the history when it changed and the last upload is old enough.
@@ -216,26 +229,19 @@ impl Inner {
             }
         }
         let tmp = self.data_dir.join("tmp");
-        let plain = tmp.join("history.jsonl");
         let enc = tmp.join("history.enc");
-        let out = tmp.join("history.up");
         let res = (|| {
-            self.export_history(&plain)?;
             let nonce = random_bytes::<19>();
-            files::encrypt_with(&plain, &enc, subkey(key, "history")?, nonce)?;
-            let _ = std::fs::remove_file(&plain);
-            // The stream nonce goes in front of the ciphertext.
-            let mut w = BufWriter::new(File::create(&out)?);
-            w.write_all(&nonce)?;
-            std::io::copy(&mut BufReader::new(File::open(&enc)?), &mut w)?;
-            w.flush()?;
-            drop(w);
+            let hist_key = subkey(key, "history")?;
+            let mut out = BufWriter::new(File::create(&enc)?);
+            out.write_all(&nonce)?;
+            let mut stream = files::StreamEncryptor::new(out, &hist_key, &nonce);
+            self.export_history(&mut stream)?;
+            stream.finish()?;
             let token = self.access_token()?;
-            self.api()?.upload("/v1/accounts/current/history", &token, &out)
+            self.api()?.upload("/v1/accounts/current/history", &token, &enc)
         })();
-        for p in [&plain, &enc, &out] {
-            let _ = std::fs::remove_file(p);
-        }
+        let _ = std::fs::remove_file(&enc);
         res.map(|()| true)
     }
 
@@ -251,7 +257,6 @@ impl Inner {
         };
         let tmp = self.data_dir.join("tmp");
         let down = tmp.join("history.down");
-        let plain = tmp.join("history.jsonl");
         let res: Result<bool> = (|| {
             let token = self.access_token()?;
             match self.api()?.download("/v1/accounts/current/history", &token, &down, MAX_HISTORY) {
@@ -261,13 +266,10 @@ impl Inner {
             let mut r = BufReader::new(File::open(&down)?);
             let mut nonce = [0u8; 19];
             r.read_exact(&mut nonce).map_err(|_| Error::Crypto("Копия переписки повреждена".into()))?;
-            files::decrypt_reader(r, &plain, &subkey(key, "history")?, &nonce)?;
-            self.import_history(&plain, key)?;
+            self.import_history(r, key, &nonce)?;
             Ok(true)
         })();
-        for p in [&down, &plain] {
-            let _ = std::fs::remove_file(p);
-        }
+        let _ = std::fs::remove_file(&down);
         let restored = res?;
         {
             let db = self.db();
@@ -309,8 +311,7 @@ impl Inner {
     }
 
     /// One JSON object per line, streamed so large histories never sit in memory.
-    fn export_history(&self, path: &Path) -> Result<()> {
-        let mut w = BufWriter::new(File::create(path)?);
+    fn export_history(&self, w: &mut impl Write) -> Result<()> {
         let db = self.db();
         let mut st = db.conn.prepare(
             "SELECT user_id, username, first_name, last_name, account_key, identity_epoch, roster_revision, verified, is_contact, added_at FROM contacts",
@@ -337,13 +338,24 @@ impl Inner {
         drop(rows);
         let mut st = db.conn.prepare(
             "SELECT id, conversation_id, sender_user_id, sender_device_id, outgoing, kind, body, reply_to, file, status, server_id, sent_at, poll, fwd, edited_at FROM messages
-             WHERE kind IN ('text','file','poll') AND status NOT IN ('queued','sending','failed') ORDER BY local_id",
+             WHERE kind IN ('text','file','poll') AND status NOT IN ('queued','sending','failed')
+               AND (kind<>'file' OR (COALESCE(json_extract(file,'$.once'),0)<>1 AND json_extract(file,'$.ttl_ms') IS NULL))
+             ORDER BY local_id",
         )?;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
+            let kind = r.get::<_, String>(5)?;
+            let file = r.get::<_, Option<String>>(8)?;
+            if kind == "file" {
+                if let Some(raw) = &file {
+                    if serde_json::from_str::<crate::outbox::FileMeta>(raw).is_ok_and(|m| m.is_ephemeral()) {
+                        continue;
+                    }
+                }
+            }
             let line = json!({"t": "message", "id": r.get::<_, String>(0)?, "conversation_id": r.get::<_, String>(1)?, "sender_user_id": r.get::<_, String>(2)?,
-                "sender_device_id": r.get::<_, String>(3)?, "outgoing": r.get::<_, i64>(4)?, "kind": r.get::<_, String>(5)?, "body": r.get::<_, String>(6)?,
-                "reply_to": r.get::<_, Option<String>>(7)?, "file": r.get::<_, Option<String>>(8)?, "status": r.get::<_, String>(9)?,
+                "sender_device_id": r.get::<_, String>(3)?, "outgoing": r.get::<_, i64>(4)?, "kind": kind, "body": r.get::<_, String>(6)?,
+                "reply_to": r.get::<_, Option<String>>(7)?, "file": file, "status": r.get::<_, String>(9)?,
                 "server_id": r.get::<_, Option<String>>(10)?, "sent_at": r.get::<_, i64>(11)?, "poll": r.get::<_, Option<String>>(12)?, "fwd": r.get::<_, Option<String>>(13)?, "edited_at": r.get::<_, i64>(14)?});
             writeln!(w, "{line}")?;
         }
@@ -365,63 +377,104 @@ impl Inner {
         Ok(())
     }
 
-    fn import_history(&self, path: &Path, key: &[u8; 32]) -> Result<()> {
+    fn import_history(&self, input: impl Read, key: &[u8; 32], nonce: &[u8; 19]) -> Result<()> {
         let mut db = self.db();
         if kv_get(&db.conn, "backup_key")?.as_deref() != Some(key.as_slice()) {
             return Err(Error::NotLoggedIn);
         }
         let me = kv_get_str(&db.conn, "user_id")?.ok_or(Error::NotLoggedIn)?;
         let tx = db.conn.transaction()?;
-        for line in BufReader::new(File::open(path)?).lines() {
-            let v: Value = serde_json::from_str(&line?)?;
-            let st = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-            let int = |k: &str| v[k].as_i64().unwrap_or(0);
-            match v["t"].as_str().unwrap_or("") {
-                "contact" if st("user_id") != me => {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO contacts(user_id, username, first_name, last_name, account_key, identity_epoch, roster_revision, verified, is_contact, added_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                        params![st("user_id"), st("username"), st("first_name"), st("last_name"), crate::keys::unb64(&st("account_key"))?,
-                            st("identity_epoch"), int("roster_revision"), int("verified"), int("is_contact"), int("added_at")],
-                    )?;
+        let hist_key = subkey(key, "history")?;
+        let mut line_buf = Zeroizing::new(Vec::<u8>::new());
+        files::decrypt_chunks(input, &*hist_key, nonce, |chunk| {
+            let mut start = 0;
+            for (i, &b) in chunk.iter().enumerate() {
+                if b == b'\n' {
+                    line_buf.extend_from_slice(&chunk[start..i]);
+                    if !line_buf.is_empty() {
+                        let line = std::str::from_utf8(&line_buf).map_err(|_| Error::Crypto("Копия переписки повреждена".into()))?;
+                        import_history_line(&tx, &me, line)?;
+                        line_buf.clear();
+                    }
+                    start = i + 1;
                 }
-                "conversation" => {
-                    let tags = if st("tags").is_empty() { "{}".to_string() } else { st("tags") };
-                    tx.execute(
-                        "INSERT OR IGNORE INTO conversations(id, kind, title, peer_user_id, owner_id, revision, members, archived, left_group, last_activity, last_preview, description, tags)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                        params![st("id"), st("kind"), st("title"), v["peer_user_id"].as_str(), v["owner_id"].as_str(), st("revision"), st("members"),
-                            int("archived"), int("left_group"), int("last_activity"), st("last_preview"), st("description"), tags],
-                    )?;
-                }
-                "message" => {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO messages(id, conversation_id, sender_user_id, sender_device_id, outgoing, kind, body, reply_to, file, status, server_id, sent_at, poll, fwd, edited_at)
-                         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
-                         WHERE NOT EXISTS(SELECT 1 FROM deleted_messages WHERE message_id=?1 AND conversation_id=?2 AND sender_user_id=?3)",
-                        params![st("id"), st("conversation_id"), st("sender_user_id"), st("sender_device_id"), int("outgoing"), st("kind"), st("body"),
-                            v["reply_to"].as_str(), v["file"].as_str(), st("status"), v["server_id"].as_str(), int("sent_at"), v["poll"].as_str(), v["fwd"].as_str(), int("edited_at")],
-                    )?;
-                }
-                "delete" => {
-                    Self::apply_delete(&tx, &st("conversation_id"), &st("sender_user_id"), &json!({"id": st("id")}))?;
-                }
-                "vote" => {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO poll_votes(poll_id, user_id, choices, at) VALUES (?1, ?2, ?3, ?4)",
-                        params![st("poll_id"), st("user_id"), st("choices"), int("at")],
-                    )?;
-                }
-                _ => {}
             }
+            if start < chunk.len() {
+                line_buf.extend_from_slice(&chunk[start..]);
+                if line_buf.len() > (4 << 20) {
+                    return Err(Error::Crypto("Копия переписки повреждена".into()));
+                }
+            }
+            Ok(())
+        })?;
+        if !line_buf.is_empty() {
+            let line = std::str::from_utf8(&line_buf).map_err(|_| Error::Crypto("Копия переписки повреждена".into()))?;
+            import_history_line(&tx, &me, line)?;
+            line_buf.clear();
         }
         tx.commit()?;
         Ok(())
     }
 }
 
+fn import_history_line(tx: &rusqlite::Transaction, me: &str, line: &str) -> Result<()> {
+    let v: Value = serde_json::from_str(line)?;
+    let st = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let int = |k: &str| v[k].as_i64().unwrap_or(0);
+    match v["t"].as_str().unwrap_or("") {
+        "contact" if st("user_id") != me => {
+            tx.execute(
+                "INSERT OR IGNORE INTO contacts(user_id, username, first_name, last_name, account_key, identity_epoch, roster_revision, verified, is_contact, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![st("user_id"), st("username"), st("first_name"), st("last_name"), crate::keys::unb64(&st("account_key"))?,
+                    st("identity_epoch"), int("roster_revision"), int("verified"), int("is_contact"), int("added_at")],
+            )?;
+        }
+        "conversation" => {
+            let tags = if st("tags").is_empty() { "{}".to_string() } else { st("tags") };
+            tx.execute(
+                "INSERT OR IGNORE INTO conversations(id, kind, title, peer_user_id, owner_id, revision, members, archived, left_group, last_activity, last_preview, description, tags)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![st("id"), st("kind"), st("title"), v["peer_user_id"].as_str(), v["owner_id"].as_str(), st("revision"), st("members"),
+                    int("archived"), int("left_group"), int("last_activity"), st("last_preview"), st("description"), tags],
+            )?;
+        }
+        "message" => {
+            let kind = st("kind");
+            let file = match v["file"].as_str() {
+                Some(raw) if kind == "file" => {
+                    let Ok(meta) = serde_json::from_str::<crate::outbox::FileMeta>(raw) else {
+                        return Ok(());
+                    };
+                    Some(serde_json::to_string(&meta.sanitized())?)
+                }
+                other => other.map(str::to_string),
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO messages(id, conversation_id, sender_user_id, sender_device_id, outgoing, kind, body, reply_to, file, status, server_id, sent_at, poll, fwd, edited_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
+                 WHERE NOT EXISTS(SELECT 1 FROM deleted_messages WHERE message_id=?1 AND conversation_id=?2 AND sender_user_id=?3)",
+                params![st("id"), st("conversation_id"), st("sender_user_id"), st("sender_device_id"), int("outgoing"), kind, st("body"),
+                    v["reply_to"].as_str(), file, st("status"), v["server_id"].as_str(), int("sent_at"), v["poll"].as_str(), v["fwd"].as_str(), int("edited_at")],
+            )?;
+        }
+        "delete" => {
+            Inner::apply_delete(tx, &st("conversation_id"), &st("sender_user_id"), &json!({"id": st("id")}))?;
+        }
+        "vote" => {
+            tx.execute(
+                "INSERT OR IGNORE INTO poll_votes(poll_id, user_id, choices, at) VALUES (?1, ?2, ?3, ?4)",
+                params![st("poll_id"), st("user_id"), st("choices"), int("at")],
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::BufRead;
     use super::*;
 
     #[test]
@@ -438,7 +491,7 @@ mod tests {
         )).unwrap();
         let nonce = [3; 19];
         let encrypted = dir.join("legacy.enc");
-        files::encrypt_with(&legacy, &encrypted, subkey(&key, "history").unwrap(), nonce).unwrap();
+        files::encrypt_with(&legacy, &encrypted, *subkey(&key, "history").unwrap(), nonce).unwrap();
         let mut payload = nonce.to_vec();
         payload.extend(std::fs::read(encrypted).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -514,5 +567,20 @@ mod tests {
         let blob = seal_keys(&a.backup, b"identity").unwrap();
         assert_eq!(open_keys(&b.backup, &blob).unwrap(), b"identity");
         assert!(open_keys(&c.backup, &blob).is_err());
+    }
+
+    #[test]
+    fn recovery_auth_and_backup_keys_are_domain_separated() {
+        let secret = [77u8; 32];
+        let auth = recovery_auth_token(&secret).unwrap();
+        let enc = recovery_backup_key(&secret).unwrap();
+        assert_ne!(&auth[..], &enc[..]);
+        assert_ne!(&auth[..], &secret[..]);
+        assert_ne!(crate::keys::sha256(&*auth), crate::keys::sha256(&secret));
+
+        let blob = seal_recovery(&secret, b"acc-id", &[9u8; 32]).unwrap();
+        let opened = open_recovery(&secret, &blob).unwrap();
+        assert_eq!(opened.account_identity, b"acc-id");
+        assert!(open_recovery(&auth, &blob).is_err());
     }
 }

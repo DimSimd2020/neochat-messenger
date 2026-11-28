@@ -22,6 +22,8 @@ public:
     using Callback = std::function<void(const QJsonValue &result, const CoreError &error)>;
 
     static Core *instance();
+    static void setAllowTestServer(bool allow);
+    static bool allowTestServer();
     bool open(const QString &dataDir, const QString &dbKeyHex, QString *error);
     void close();
     QString accountId() const { return m_accountId; }

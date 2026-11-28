@@ -30,7 +30,8 @@
         android:icon="@mipmap/ic_launcher"
         android:label="NeoChat"
         android:supportsRtl="false"
-        android:theme="@style/Theme.NeoChat">
+        android:theme="@style/Theme.NeoChat"
+        android:usesCleartextTraffic="false">
 
         <meta-data android:name="firebase_messaging_auto_init_enabled" android:value="false" />
         <meta-data android:name="firebase_messaging_installation_id_enabled" android:value="true" />

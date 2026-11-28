@@ -321,15 +321,33 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		if time.Now().After(expires) {
+			if approved != nil {
+				if _, err := tx.Exec(r.Context(), `DELETE FROM device_links WHERE id=$1`, id); err != nil {
+					return err
+				}
+			}
+			out = map[string]any{"status": "expired"}
+			return nil
+		}
 		if approved == nil || userID == nil {
 			out = map[string]any{"status": "pending"}
-			if time.Now().After(expires) {
-				out["status"] = "expired"
-			}
 			return nil
 		}
 		var d deviceIn
-		json.Unmarshal(dev, &d)
+		if err := json.Unmarshal(dev, &d); err != nil {
+			return err
+		}
+		var active bool
+		if err := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM devices WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL)`, d.DeviceID, *userID).Scan(&active); err != nil {
+			return err
+		}
+		if !active {
+			if _, err := tx.Exec(r.Context(), `DELETE FROM device_links WHERE id=$1`, id); err != nil {
+				return err
+			}
+			return errCommitThen(errNotFound)
+		}
 		var username string
 		if err := tx.QueryRow(r.Context(), `SELECT `+nicknameSQL+` FROM users WHERE id=$1`, *userID).Scan(&username); err != nil {
 			return err
@@ -344,6 +362,10 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 		out = map[string]any{"status": "approved", "session": tokens, "user_id": *userID, "username": username, "sealed": sealed}
 		return nil
 	})
+	var ct *commitThen
+	if errors.As(err, &ct) {
+		err = ct.err
+	}
 	if err != nil {
 		s.fail(w, r, err)
 		return

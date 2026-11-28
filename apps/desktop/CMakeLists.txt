@@ -66,6 +66,12 @@ qt_add_resources(neochat_ui "qt_ru" PREFIX "/i18n" BASE "${QT6_INSTALL_PREFIX}/$
 set(EMOJI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/animated-emoji")
 file(GLOB EMOJI_FILES CONFIGURE_DEPENDS "${EMOJI_DIR}/*.png" "${EMOJI_DIR}/index.json")
 qt_add_resources(neochat_ui "animated_emoji" PREFIX "/animated-emoji" BASE "${EMOJI_DIR}" OPTIONS -no-compress FILES ${EMOJI_FILES})
+set(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+qt_add_resources(neochat_ui "licenses" PREFIX "/licenses" BASE "${REPO_ROOT}" FILES
+    "${REPO_ROOT}/LICENSE"
+    "${REPO_ROOT}/THIRD_PARTY_NOTICES.txt"
+    "${REPO_ROOT}/core/fonts/OFL-XITS.txt"
+    "${REPO_ROOT}/assets/animated-emoji/NOTICE")
 target_include_directories(neochat_ui PUBLIC "${NEOCORE_DIR}/include" src)
 # A build that is not released from git (alpha) says so next to its version.
 set(NEOCHAT_TAG "" CACHE STRING "Build tag shown next to the version, e.g. alpha")

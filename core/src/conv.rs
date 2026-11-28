@@ -50,7 +50,7 @@ impl Inner {
         let mut archived = c["archived"].as_bool().unwrap_or(false);
         let mut peer: Option<String> = None;
         let owner = c["owner_id"].as_str().map(str::to_string);
-        let mut verified: Option<(GroupState, Vec<u8>)> = None;
+        let mut verified: Option<(GroupState, Vec<u8>, u64)> = None;
         if kind == "direct" {
             if server_members.len() != 2 || !server_members.contains(&me) {
                 return Err(Error::Crypto("Некорректный состав личного диалога".into()));
@@ -92,7 +92,7 @@ impl Inner {
             if rev != st.revision + leaves.len() as u64 || members != server_members {
                 return Err(Error::Crypto("Состав группы не совпадает с подписанным владельцем".into()));
             }
-            verified = Some((st, blob));
+            verified = Some((st, blob, rev));
         }
         // Every recipient device must be listed in a verified roster of a verified member.
         let recipients = c["recipients"].as_array().cloned().unwrap_or_default();
@@ -113,11 +113,48 @@ impl Inner {
         }
         let members_json = serde_json::to_string(&server_members)?;
         let db = self.db();
+        let existing: Option<(String, Option<String>, Option<String>, String, i64, Option<Vec<u8>>)> = db
+            .conn
+            .query_row(
+                "SELECT kind, owner_id, peer_user_id, revision, state_rev, state_blob FROM conversations WHERE id=?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        if let Some((old_kind, old_owner, old_peer, old_rev_str, old_state_rev, old_blob)) = existing {
+            if old_kind != kind {
+                return Err(Error::Crypto("Тип беседы изменился".into()));
+            }
+            if kind == "direct" {
+                if old_peer != peer {
+                    return Err(Error::Crypto("Собеседник личного диалога изменился".into()));
+                }
+            } else {
+                if old_owner != owner {
+                    return Err(Error::Crypto("Владелец группы изменился".into()));
+                }
+                if let Some((st, blob, rev)) = &verified {
+                    let local_rev: u64 = old_rev_str.parse().unwrap_or(0);
+                    let local_state_rev: u64 = old_blob
+                        .as_deref()
+                        .and_then(|b| GroupState::decode(b).ok())
+                        .map(|s| s.revision)
+                        .unwrap_or(0)
+                        .max(old_state_rev.max(0) as u64);
+                    if st.revision < local_state_rev || *rev < local_rev {
+                        return Err(Error::Crypto("Сервер вернул устаревшее состояние группы".into()));
+                    }
+                    if st.revision == local_state_rev && old_blob.as_deref().is_some_and(|ob| ob != blob.as_slice()) {
+                        return Err(Error::Crypto("Состояние группы не совпадает с локальной записью".into()));
+                    }
+                }
+            }
+        }
         db.conn.execute(
             "INSERT INTO conversations(id, kind, peer_user_id, owner_id, revision, members, recipients, recipient_rev, archived, left_group, last_activity)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)
              ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, members=excluded.members, recipients=excluded.recipients,
-               recipient_rev=excluded.recipient_rev, archived=excluded.archived, owner_id=excluded.owner_id, left_group=0",
+               recipient_rev=excluded.recipient_rev, archived=excluded.archived, left_group=0",
             params![
                 id,
                 kind,
@@ -139,7 +176,7 @@ impl Inner {
             .filter_map(|m| Some((m["user_id"].as_str()?.to_string(), json!(m["muted_until"].as_i64()?))))
             .collect();
         db.conn.execute("UPDATE conversations SET muted=?2 WHERE id=?1", params![id, Value::Object(muted).to_string()])?;
-        if let Some((st, blob)) = verified {
+        if let Some((st, blob, _)) = verified {
             // Admins come from the verified state, never from the server's role list.
             db.conn.execute(
                 "UPDATE conversations SET admins=?2, settings=?3, state_rev=?4, state_blob=?5 WHERE id=?1",
@@ -279,15 +316,33 @@ impl Inner {
         let (me, _) = self.me()?;
         // Verify the current state first: it is the base of the next one.
         self.fetch_conversation(gid)?;
-        let cur = self.authed("GET", &format!("/v1/conversations/{gid}"), None)?;
-        let owner = cur["owner_id"].as_str().unwrap_or_default().to_string();
-        let prev_blob = unb64(cur["state"]["blob"].as_str().unwrap_or_default())?;
+        let (kind, owner, prev_rev_str, prev_blob, left_group, archived): (String, Option<String>, String, Option<Vec<u8>>, i64, i64) = self
+            .db()
+            .conn
+            .query_row(
+                "SELECT kind, owner_id, revision, state_blob, left_group, archived FROM conversations WHERE id=?1",
+                [gid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?
+            .ok_or_else(|| Error::Invalid("Беседа не найдена".into()))?;
+        if kind != "group" && kind != "channel" {
+            return Err(Error::Invalid("Состав можно менять только в группе или канале".into()));
+        }
+        if left_group != 0 || archived != 0 {
+            return Err(Error::Invalid("Вы больше не можете менять состав этой беседы".into()));
+        }
+        let owner = owner.ok_or_else(|| Error::Crypto("У группы нет владельца".into()))?;
+        let prev_blob = prev_blob.ok_or_else(|| Error::Crypto("Отсутствует проверенное состояние группы".into()))?;
         let prev_state = GroupState::decode(&prev_blob)?;
+        if prev_state.channel != (kind == "channel") || prev_state.owner_id != owner {
+            return Err(Error::Crypto("Состояние группы не совпадает с локальной записью".into()));
+        }
         let is_owner = owner == me;
         if !is_owner && !prev_state.admins.contains(&me) {
             return Err(Error::Invalid("Состав меняют владелец и админы".into()));
         }
-        let prev: u64 = cur["revision"].as_str().unwrap_or("0").parse().unwrap_or(0);
+        let prev: u64 = prev_rev_str.parse().unwrap_or(0);
         let mut members: BTreeSet<String> = ids(&p["member_ids"]);
         members.insert(owner.clone());
         // Clients send "everyone except me"; the caller stays a member (an admin
@@ -622,4 +677,103 @@ impl Inner {
 /// A JSON array of ids as a set.
 fn ids(v: &Value) -> BTreeSet<String> {
     v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Core;
+    use libsignal_protocol::IdentityKeyPair;
+
+    #[test]
+    fn apply_conversation_rejects_identity_hijack_and_rollback() {
+        let dir = std::env::temp_dir().join(format!("neochat-conv-{}", Uuid::new_v4()));
+        let core = Core::open(&json!({"data_dir": dir, "db_key": "ab".repeat(32), "foreground": false}), Box::new(|_| {})).unwrap();
+        let me = Uuid::new_v4().to_string();
+        let owner_id = Uuid::new_v4().to_string();
+        let other_id = Uuid::new_v4().to_string();
+        let my_dev = Uuid::new_v4().to_string();
+        let owner_key = IdentityKeyPair::generate(&mut rand::rng());
+        let other_key = IdentityKeyPair::generate(&mut rand::rng());
+        {
+            let db = core.inner.db();
+            kv_set(&db.conn, "user_id", me.as_bytes()).unwrap();
+            kv_set(&db.conn, "device_id", my_dev.as_bytes()).unwrap();
+            kv_set(&db.conn, "account_key", &owner_key.identity_key().serialize()).unwrap();
+            for (uid, uname, k) in [
+                (&owner_id, "owner", owner_key.identity_key().serialize()),
+                (&other_id, "other", other_key.identity_key().serialize()),
+            ] {
+                db.conn.execute(
+                    "INSERT INTO contacts(user_id, username, account_key, added_at) VALUES (?1, ?2, ?3, 1)",
+                    params![uid, uname, &k[..]],
+                ).unwrap();
+            }
+        }
+
+        let gid = Uuid::new_v4().to_string();
+        let make_group = |rev: u64, prev: [u8; 32], owner: &str, signer_key: &IdentityKeyPair, kind: &str, members: Vec<String>| {
+            let st = GroupState {
+                group_id: gid.clone(),
+                revision: rev,
+                prev_hash: prev,
+                owner_id: owner.to_string(),
+                members: members.clone(),
+                signer_id: owner.to_string(),
+                channel: kind == "channel",
+                admins: vec![],
+            };
+            let blob = st.encode().unwrap();
+            let sig = keys::sign_blob(signer_key, &blob).unwrap();
+            let ms: Vec<Value> = members.into_iter().map(|u| json!({"user_id": u})).collect();
+            (blob.clone(), json!({
+                "id": gid,
+                "kind": kind,
+                "owner_id": owner,
+                "revision": rev.to_string(),
+                "members": ms,
+                "recipients": [],
+                "state": {"blob": b64(&blob), "signature": b64(&sig)},
+            }))
+        };
+
+        let (blob1, g1) = make_group(1, [0; 32], &owner_id, &owner_key, "group", vec![owner_id.clone(), me.clone()]);
+        core.inner.apply_conversation(&g1).unwrap();
+
+        let (blob2, g2) = make_group(2, keys::sha256(&blob1), &owner_id, &owner_key, "group", vec![owner_id.clone(), me.clone(), other_id.clone()]);
+        core.inner.apply_conversation(&g2).unwrap();
+
+        // Reject kind change.
+        let (_, bad_kind) = make_group(3, keys::sha256(&blob2), &owner_id, &owner_key, "channel", vec![owner_id.clone(), me.clone()]);
+        assert!(core.inner.apply_conversation(&bad_kind).is_err());
+
+        // Reject owner hijack.
+        let (_, bad_owner) = make_group(3, keys::sha256(&blob2), &other_id, &other_key, "group", vec![other_id.clone(), me.clone()]);
+        assert!(core.inner.apply_conversation(&bad_owner).is_err());
+
+        // Reject revision rollback.
+        assert!(core.inner.apply_conversation(&g1).is_err());
+
+        // Direct chat rejects peer_user_id change.
+        let did = Uuid::new_v4().to_string();
+        let dm1 = json!({
+            "id": did,
+            "kind": "direct",
+            "revision": "1",
+            "members": [{"user_id": me}, {"user_id": owner_id}],
+            "recipients": [],
+        });
+        core.inner.apply_conversation(&dm1).unwrap();
+        let dm_hijack = json!({
+            "id": did,
+            "kind": "direct",
+            "revision": "1",
+            "members": [{"user_id": me}, {"user_id": other_id}],
+            "recipients": [],
+        });
+        assert!(core.inner.apply_conversation(&dm_hijack).is_err());
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

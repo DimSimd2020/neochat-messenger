@@ -14,6 +14,7 @@ use std::time::Duration;
 use libsignal_protocol::{IdentityKey, IdentityKeyPair};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use crate::api::Api;
 use crate::backup;
@@ -42,6 +43,7 @@ pub struct Inner {
     pub conn_state: AtomicU8,
     refresh_lock: Mutex<()>,
     pub(crate) history_lock: Mutex<()>,
+    pub(crate) history_running: AtomicBool,
     pub(crate) update_lock: Mutex<()>,
     pub(crate) story_download_lock: Mutex<()>,
     pub ws_active: AtomicBool,
@@ -69,11 +71,7 @@ impl Core {
         }
         let db = Db::open(data_dir.join("neochat.db").to_str().unwrap_or("neochat.db"), &key)?;
         // Leftover decrypted temp files from a previous run are removed on start.
-        if let Ok(rd) = std::fs::read_dir(data_dir.join("tmp")) {
-            for e in rd.flatten() {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
+        clear_dir(&data_dir.join("tmp"));
         let inner = Arc::new(Inner {
             db: Mutex::new(db),
             data_dir,
@@ -86,6 +84,7 @@ impl Core {
             conn_state: AtomicU8::new(STATE_OFFLINE),
             refresh_lock: Mutex::new(()),
             history_lock: Mutex::new(()),
+            history_running: AtomicBool::new(false),
             update_lock: Mutex::new(()),
             story_download_lock: Mutex::new(()),
             ws_active: AtomicBool::new(false),
@@ -455,7 +454,7 @@ impl Inner {
         let device = keys::new_device()?;
         let account = IdentityKeyPair::generate(&mut rand::rng());
         let secret = keys::random_bytes::<32>();
-        let history_key = keys::random_bytes::<32>();
+        let history_key = Zeroizing::new(keys::random_bytes::<32>());
         let roster = Roster {
             username: username.clone(),
             epoch: 1,
@@ -465,6 +464,7 @@ impl Inner {
             devices: vec![device.roster_entry()],
         };
         let (blob, sig) = roster.sign(&account)?;
+        let recovery_auth = backup::recovery_auth_token(&secret)?;
         let body = json!({
             "email_ticket": p["email_ticket"].as_str().unwrap_or(""),
             "username": nickname,
@@ -473,7 +473,7 @@ impl Inner {
             "key_backup": b64(&backup::seal_key_bundle(&pw.backup, &account.serialize(), &history_key)?),
             "recovery_backup": b64(&backup::seal_recovery(&secret, &account.serialize(), &history_key)?),
             "account_identity_key": b64(&account.identity_key().serialize()),
-            "recovery_hash": b64(&keys::sha256(&secret)),
+            "recovery_hash": b64(&keys::sha256(&*recovery_auth)),
             "device": self.device_upload(&device, p)?,
             "roster": {"revision": "1", "blob": b64(&blob), "signature": b64(&sig)},
         });
@@ -484,7 +484,7 @@ impl Inner {
         device.persist(&tx)?;
         self.store_account(&tx, &server, &out, &username, true)?;
         kv_set(&tx, "account_identity", &account.serialize())?;
-        kv_set(&tx, "backup_key", &history_key)?;
+        kv_set(&tx, "backup_key", &*history_key)?;
         kv_set(&tx, "pending_recovery_secret", &secret)?;
         self.store_own_roster(&tx, "1", &blob, &sig, &account.identity_key().serialize())?;
         tx.commit()?;
@@ -495,7 +495,7 @@ impl Inner {
 
     fn store_account(&self, tx: &rusqlite::Connection, server: &str, out: &Value, username: &str, primary: bool) -> Result<()> {
         kv_set(tx, "server", server.trim_end_matches('/').as_bytes())?;
-        set_history_owner(tx, out["user_id"].as_str().unwrap_or_default())?;
+        set_history_owner(tx, &self.data_dir, out["user_id"].as_str().unwrap_or_default())?;
         kv_set(tx, "user_id", out["user_id"].as_str().unwrap_or_default().as_bytes())?;
         kv_set(tx, "username", username.as_bytes())?;
         kv_set(tx, "primary", if primary { b"1" } else { b"0" })?;
@@ -606,7 +606,7 @@ impl Inner {
         let Some(account) = keys::account_keypair(&self.db().conn)? else {
             return Ok(());
         };
-        let history_key = self.backup_key()?.unwrap_or(*pw.backup);
+        let history_key = self.backup_key()?.unwrap_or_else(|| Zeroizing::new(*pw.backup));
         self.authed(
             "PUT",
             "/v1/accounts/current/key-backup",
@@ -622,7 +622,9 @@ impl Inner {
         let pending = kv_get(&self.db().conn, "pending_recovery_secret")?;
         let secret = pending.and_then(|b| <[u8; 32]>::try_from(b).ok());
         if let Some(secret) = secret {
-            if current_hash.as_deref().is_some_and(|h| h == keys::sha256(&secret)) {
+            let auth_hash = keys::sha256(&*backup::recovery_auth_token(&secret)?);
+            let legacy_hash = keys::sha256(&secret);
+            if current_hash.as_deref().is_some_and(|h| h == auth_hash || h == legacy_hash) {
                 return Ok(Some(keys::recovery_encode(&secret)));
             }
             kv_del(&self.db().conn, "pending_recovery_secret")?;
@@ -635,11 +637,12 @@ impl Inner {
         let history_key = self.backup_key()?.ok_or(Error::NotLoggedIn)?;
         let secret = keys::random_bytes::<32>();
         let recovery_backup = backup::seal_recovery(&secret, &account.serialize(), &history_key)?;
+        let recovery_auth = backup::recovery_auth_token(&secret)?;
         kv_set(&self.db().conn, "pending_recovery_secret", &secret)?;
         self.authed(
             "PUT",
             "/v1/accounts/current/recovery-backup",
-            Some(&json!({"recovery_hash": b64(&keys::sha256(&secret)), "recovery_backup": b64(&recovery_backup)})),
+            Some(&json!({"recovery_hash": b64(&keys::sha256(&*recovery_auth)), "recovery_backup": b64(&recovery_backup)})),
         )?;
         Ok(Some(keys::recovery_encode(&secret)))
     }
@@ -706,7 +709,7 @@ impl Inner {
         if account.identity_key().serialize()[..] != account_key[..] {
             return Err(Error::Crypto("Копия ключей не подходит к аккаунту".into()));
         }
-        let history_key = bundle.history_key.unwrap_or(*pw.backup);
+        let history_key = bundle.history_key.unwrap_or_else(|| Zeroizing::new(*pw.backup));
         let blob = unb64(st["roster"]["blob"].as_str().unwrap_or_default())?;
         let sig = unb64(st["roster"]["signature"].as_str().unwrap_or_default())?;
         let mut r = keys::verify_roster(&account_key, &blob, &sig)?;
@@ -738,7 +741,7 @@ impl Inner {
             device.persist(&tx)?;
             self.store_account(&tx, server, &out, username, true)?;
             kv_set(&tx, "account_identity", &account.serialize())?;
-            kv_set(&tx, "backup_key", &history_key)?;
+            kv_set(&tx, "backup_key", &*history_key)?;
             self.store_own_roster(&tx, &r.revision.to_string(), &nb, &ns, &account_key)?;
             kv_set(&tx, "history_restore_pending", b"1")?;
             tx.commit()?;
@@ -766,16 +769,30 @@ impl Inner {
     /// Restores the existing account identity and history using the offline recovery code.
     fn recover(&self, p: &Value) -> Result<Value> {
         let server = p["server"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_SERVER).to_string();
-        let username = s(p, "username")?.trim().trim_start_matches('@').to_lowercase();
-        let old_secret = keys::recovery_decode(s(p, "recovery_code")?)?;
-        let pw = backup::derive(&username, s(p, "new_password")?)?;
+        let login = s(p, "username")?.trim().trim_start_matches('@').to_lowercase();
+        let (salt, username) = Self::password_salt(&server, &login)?;
+        let old_secret = zeroize::Zeroizing::new(keys::recovery_decode(s(p, "recovery_code")?)?);
+        let pw = backup::derive(&salt, s(p, "new_password")?)?;
         let api = Api::new(&server);
-        let prepared = api.call(
+        let auth_secret = backup::recovery_auth_token(&old_secret)?;
+        let (prepared, prepare_secret) = match api.call(
             "POST",
             "/v1/accounts/recover/prepare",
             None,
-            Some(&json!({"username": username, "recovery_secret": b64(&old_secret)})),
-        )?;
+            Some(&json!({"username": username, "recovery_secret": b64(&*auth_secret)})),
+        ) {
+            Ok(v) => (v, auth_secret),
+            Err(e) if matches!(&e, Error::Api { status: 401, code, .. } if code == "invalid_recovery") => {
+                let v = api.call(
+                    "POST",
+                    "/v1/accounts/recover/prepare",
+                    None,
+                    Some(&json!({"username": username, "recovery_secret": b64(&*old_secret)})),
+                )?;
+                (v, old_secret.clone())
+            }
+            Err(e) => return Err(e),
+        };
         let account_key = unb64(s(&prepared, "account_identity_key")?)?;
         let bundle = backup::open_recovery(&old_secret, &unb64(s(&prepared, "recovery_backup")?)?)?;
         let account = IdentityKeyPair::try_from(bundle.account_identity.as_slice())?;
@@ -788,7 +805,7 @@ impl Inner {
         let mut roster = keys::verify_roster(&account_key, &old_blob, &old_sig)?;
         let old_revision = s(&prepared["roster"], "revision")?.parse::<u64>().map_err(|_| Error::Crypto("Повреждён список устройств".into()))?;
         let epoch = s(&prepared, "identity_epoch")?.parse::<u64>().map_err(|_| Error::Crypto("Повреждена версия личности".into()))?;
-        if roster.username != username || roster.revision != old_revision || roster.epoch != epoch {
+        if (roster.username != username && roster.username != salt) || roster.revision != old_revision || roster.epoch != epoch {
             return Err(Error::Crypto("Копия ключей не совпадает с аккаунтом".into()));
         }
         let device = keys::new_device()?;
@@ -800,13 +817,14 @@ impl Inner {
         let (blob, sig) = roster.sign(&account)?;
         let key_backup = backup::seal_key_bundle(&pw.backup, &account.serialize(), &history_key)?;
         let recovery_backup = backup::seal_recovery(&secret, &account.serialize(), &history_key)?;
+        let recovery_auth = backup::recovery_auth_token(&secret)?;
         let body = json!({
             "username": username,
-            "recovery_secret": b64(&old_secret),
+            "recovery_secret": b64(&*prepare_secret),
             "new_password": pw.auth,
             "key_backup": b64(&key_backup),
             "recovery_backup": b64(&recovery_backup),
-            "recovery_hash": b64(&keys::sha256(&secret)),
+            "recovery_hash": b64(&keys::sha256(&*recovery_auth)),
             "account_identity_key": b64(&account.identity_key().serialize()),
             "device": self.device_upload(&device, p)?,
             "roster": {"revision": rev.to_string(), "blob": b64(&blob), "signature": b64(&sig)},
@@ -818,7 +836,7 @@ impl Inner {
         device.persist(&tx)?;
         self.store_account(&tx, &server, &out, &username, true)?;
         kv_set(&tx, "account_identity", &account.serialize())?;
-        kv_set(&tx, "backup_key", &history_key)?;
+        kv_set(&tx, "backup_key", &*history_key)?;
         kv_set(&tx, "pending_recovery_secret", &secret)?;
         kv_set(&tx, "history_restore_pending", b"1")?;
         self.store_own_roster(&tx, &rev.to_string(), &blob, &sig, &account.identity_key().serialize())?;
@@ -862,16 +880,18 @@ impl Inner {
     }
 
     fn qr_login_poll(&self) -> Result<Value> {
-        let (server, link_id, secret, transfer) = {
+        let (server, link_id, secret, transfer, my_device) = {
             let db = self.db();
             (
                 kv_get_str(&db.conn, "server")?.ok_or(Error::NotLoggedIn)?,
                 kv_get_str(&db.conn, "link_id")?.ok_or_else(|| Error::Invalid("Вход по QR-коду не начат".into()))?,
                 kv_get_str(&db.conn, "link_secret")?.unwrap_or_default(),
                 kv_get(&db.conn, "link_transfer")?.unwrap_or_default(),
+                kv_get_str(&db.conn, "device_id")?.unwrap_or_default(),
             )
         };
-        let out = Api::new(&server).get_with_header(&format!("/v1/devices/qr/{link_id}"), ("X-Link-Secret", &secret))?;
+        let api = Api::new(&server);
+        let out = api.get_with_header(&format!("/v1/devices/qr/{link_id}"), ("X-Link-Secret", &secret))?;
         let status = out["status"].as_str().unwrap_or("pending").to_string();
         if status != "approved" {
             return Ok(json!({"status": status}));
@@ -881,12 +901,30 @@ impl Inner {
         let account = IdentityKeyPair::try_from(unb64(s(&sealed, "account_identity")?)?.as_slice())?;
         let backup_key: [u8; 32] = unb64(s(&sealed, "backup_key")?)?.try_into().map_err(|_| Error::Crypto("Повреждён ключ копии".into()))?;
         let user_id = s(&out, "user_id")?.to_string();
+        if user_id.is_empty() || user_id.contains(['/', '\\', '?', '#']) || user_id.contains("..") {
+            return Err(Error::Invalid("Некорректный идентификатор пользователя".into()));
+        }
+        let username = s(&out, "username")?;
+        let access = s(&out["session"], "access_token")?;
+        let _ = s(&out["session"], "refresh_token")?;
+        // Verify the roster against the returned session BEFORE committing keys/tokens or wiping local state.
+        let me = api.call("GET", &format!("/v1/users/{user_id}"), Some(access), None)?;
+        let account_key = account.identity_key().serialize().to_vec();
+        if unb64(s(&me, "account_identity_key")?)? != account_key {
+            return Err(Error::Crypto("Ключ аккаунта не совпадает. Вход отменён".into()));
+        }
+        let blob = unb64(me["roster"]["blob"].as_str().unwrap_or_default())?;
+        let sig = unb64(me["roster"]["signature"].as_str().unwrap_or_default())?;
+        let roster = keys::verify_roster(&account_key, &blob, &sig)?;
+        if !roster.devices.iter().any(|d| d.device_id == my_device) {
+            return Err(Error::Crypto("Список устройств не содержит это устройство".into()));
+        }
         {
             let mut db = self.db();
             let tx = db.conn.transaction()?;
-            set_history_owner(&tx, &user_id)?;
+            set_history_owner(&tx, &self.data_dir, &user_id)?;
             kv_set(&tx, "user_id", user_id.as_bytes())?;
-            kv_set(&tx, "username", s(&out, "username")?.as_bytes())?;
+            kv_set(&tx, "username", username.as_bytes())?;
             kv_set(&tx, "primary", b"1")?;
             kv_set(&tx, "account_identity", &account.serialize())?;
             kv_set(&tx, "backup_key", &backup_key)?;
@@ -895,24 +933,8 @@ impl Inner {
             for k in ["link_id", "link_secret", "link_transfer"] {
                 kv_del(&tx, k)?;
             }
+            self.store_own_roster(&tx, me["roster"]["revision"].as_str().unwrap_or("1"), &blob, &sig, &account_key)?;
             tx.commit()?;
-        }
-        // The roster on the server must be signed by the account we just received and list this device.
-        let me = self.authed("GET", &format!("/v1/users/{user_id}"), None)?;
-        let account_key = account.identity_key().serialize().to_vec();
-        if unb64(s(&me, "account_identity_key")?)? != account_key {
-            return Err(Error::Crypto("Ключ аккаунта не совпадает. Вход отменён".into()));
-        }
-        let blob = unb64(me["roster"]["blob"].as_str().unwrap_or_default())?;
-        let sig = unb64(me["roster"]["signature"].as_str().unwrap_or_default())?;
-        let roster = keys::verify_roster(&account_key, &blob, &sig)?;
-        {
-            let db = self.db();
-            let my_device = kv_get_str(&db.conn, "device_id")?.unwrap_or_default();
-            if !roster.devices.iter().any(|d| d.device_id == my_device) {
-                return Err(Error::Crypto("Список устройств не содержит это устройство".into()));
-            }
-            self.store_own_roster(&db.conn, me["roster"]["revision"].as_str().unwrap_or("1"), &blob, &sig, &account_key)?;
         }
         if let Err(e) = self.restore_history(&backup_key) {
             self.emit(json!({"type": "warning", "message": format!("Переписку не удалось перенести: {}", e.message())}));
@@ -929,6 +951,9 @@ impl Inner {
             return Err(Error::Invalid("Это не QR-код входа NeoChat".into()));
         }
         let (link_id, qr_identity, qr_auth) = (parts[2], unb64(parts[3])?, unb64(parts[4])?);
+        if !valid_link_id(link_id) {
+            return Err(Error::Invalid("Это не QR-код входа NeoChat".into()));
+        }
         let transfer: [u8; 32] = unb64(parts[5])?.try_into().map_err(|_| Error::Invalid("Это не QR-код входа NeoChat".into()))?;
         let (account, backup_key) = {
             let db = self.db();
@@ -1066,10 +1091,11 @@ impl Inner {
         let roster = keys::verify_roster(&account_key, &blob, &sig)?;
         let mut db = self.db();
         let tx = db.conn.transaction()?;
-        let existing: Option<(Vec<u8>, i64)> = tx
-            .query_row("SELECT account_key, roster_revision FROM contacts WHERE user_id=?1", [&user_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        let existing: Option<(Vec<u8>, i64, i64)> = tx
+            .query_row("SELECT account_key, roster_revision, key_changed FROM contacts WHERE user_id=?1", [&user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
         let mut key_changed = false;
+        let was_key_changed = existing.as_ref().is_some_and(|(_, _, c)| *c == 1);
         match &existing {
             None => {
                 tx.execute(
@@ -1077,7 +1103,7 @@ impl Inner {
                     params![user_id, s(u, "username")?, account_key, u["identity_epoch"].as_str().unwrap_or("1"), roster.revision as i64, now_ms()],
                 )?;
             }
-            Some((old_key, old_rev)) => {
+            Some((old_key, old_rev, _)) => {
                 if *old_key != account_key {
                     key_changed = true;
                     tx.execute(
@@ -1136,14 +1162,18 @@ impl Inner {
                 params![user_id, first.trim(), last.trim()],
             )?;
         }
-        // Devices from the newest verified roster. After a key change, decrypting from
-        // the new devices works, but sending stays blocked until the user accepts.
-        tx.execute("DELETE FROM known_devices WHERE user_id=?1", [&user_id])?;
-        for d in &roster.devices {
-            tx.execute(
-                "INSERT OR REPLACE INTO known_devices(user_id, device_id, identity_key) VALUES (?1, ?2, ?3)",
-                params![user_id, d.device_id, d.identity_key],
-            )?;
+        // Keep existing known_devices intact while a key change awaits user confirmation.
+        if key_changed || was_key_changed {
+            kv_set(&tx, &format!("pending_roster:{user_id}"), &blob)?;
+        } else {
+            kv_del(&tx, &format!("pending_roster:{user_id}"))?;
+            tx.execute("DELETE FROM known_devices WHERE user_id=?1", [&user_id])?;
+            for d in &roster.devices {
+                tx.execute(
+                    "INSERT OR REPLACE INTO known_devices(user_id, device_id, identity_key) VALUES (?1, ?2, ?3)",
+                    params![user_id, d.device_id, d.identity_key],
+                )?;
+            }
         }
         tx.commit()?;
         drop(db);
@@ -1339,7 +1369,7 @@ impl Inner {
     }
 
     /// The user accepted a changed identity: pin the new key, drop old sessions.
-    fn accept_key_change(&self, p: &Value) -> Result<Value> {
+    fn accept_key_change(self: &Arc<Self>, p: &Value) -> Result<Value> {
         let id = s(p, "user_id")?;
         let c = self.accept_key_change_synced(id)?;
         self.contact_touch(id);
@@ -1347,7 +1377,8 @@ impl Inner {
     }
 
     /// Accepting without publishing it: also used when another own device accepted.
-    pub fn accept_key_change_synced(&self, id: &str) -> Result<Value> {
+    pub fn accept_key_change_synced(self: &Arc<Self>, id: &str) -> Result<Value> {
+        let mut applied_stored_roster = false;
         {
             let mut db = self.db();
             let tx = db.conn.transaction()?;
@@ -1355,17 +1386,61 @@ impl Inner {
                 "UPDATE contacts SET account_key=COALESCE(pending_account_key, account_key), pending_account_key=NULL, key_changed=0, verified=0 WHERE user_id=?1",
                 [id],
             )?;
-            tx.execute("UPDATE outbox SET next_at=0, request=NULL WHERE next_at=?1", [i64::MAX])?;
+            let accepted_key: Option<Vec<u8>> = tx
+                .query_row("SELECT account_key FROM contacts WHERE user_id=?1", [id], |r| r.get(0))
+                .optional()?;
+            if let Some(blob) = kv_get(&tx, &format!("pending_roster:{id}"))? {
+                if let Ok(roster) = keys::Roster::decode(&blob) {
+                    if accepted_key.as_deref() == Some(roster.account_key.as_slice()) {
+                        tx.execute("DELETE FROM known_devices WHERE user_id=?1", [id])?;
+                        for d in &roster.devices {
+                            tx.execute(
+                                "INSERT OR REPLACE INTO known_devices(user_id, device_id, identity_key) VALUES (?1, ?2, ?3)",
+                                params![id, d.device_id, d.identity_key],
+                            )?;
+                        }
+                        applied_stored_roster = true;
+                    }
+                }
+                kv_del(&tx, &format!("pending_roster:{id}"))?;
+            }
+            tx.execute(
+                "UPDATE outbox SET next_at=0, request=NULL WHERE next_at=?1
+                 AND EXISTS(SELECT 1 FROM conversations c, json_each(c.members) m WHERE c.id=outbox.conversation_id AND m.value=?2)",
+                params![i64::MAX, id],
+            )?;
             tx.commit()?;
         }
-        self.refresh_user(id)?;
+        match self.refresh_user(id) {
+            Ok(()) => {}
+            Err(Error::Network(_) | Error::NotLoggedIn) if applied_stored_roster => {}
+            Err(e) => return Err(e),
+        }
         // Sessions with devices that no verified roster lists any more are dropped.
         self.db().conn.execute("DELETE FROM sessions WHERE address NOT IN (SELECT device_id FROM known_devices)", [])?;
+        let _ = self.retry_undecrypted(true);
         self.emit(json!({"type": "contacts_changed"}));
         self.emit(json!({"type": "conversations_changed"}));
         self.wake();
         self.contact_json(id)
     }
+}
+
+pub(crate) fn valid_link_id(id: &str) -> bool {
+    (8..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn clear_dir(dir: &std::path::Path) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                let _ = std::fs::remove_dir_all(e.path());
+            } else {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(dir);
 }
 
 /// The name we gave a contact wins; otherwise the name from their profile.
@@ -1384,10 +1459,17 @@ pub fn display_name(first: &str, last: &str, username: &str) -> String {
 /// QR modules as rows of '1' (dark) and '0' so every client draws the same code.
 /// Local history belongs to one account: signing in to another account on this
 /// installation must not show the previous account's chats.
-fn set_history_owner(tx: &rusqlite::Connection, user_id: &str) -> Result<()> {
+fn set_history_owner(tx: &rusqlite::Connection, data_dir: &std::path::Path, user_id: &str) -> Result<()> {
     if kv_get_str(tx, "history_owner")?.as_deref() != Some(user_id) {
-        tx.execute_batch("DELETE FROM receipts; DELETE FROM messages; DELETE FROM conversations; DELETE FROM contacts;
-            DELETE FROM stories; DELETE FROM story_routes; DELETE FROM story_changes; DELETE FROM story_feedback;")?;
+        tx.execute_batch(
+            "DELETE FROM receipts; DELETE FROM messages; DELETE FROM conversations; DELETE FROM contacts;
+             DELETE FROM stories; DELETE FROM story_routes; DELETE FROM story_changes; DELETE FROM story_feedback;
+             DELETE FROM poll_votes; DELETE FROM reactions; DELETE FROM account_state;
+             DELETE FROM consumed_media; DELETE FROM deleted_messages; DELETE FROM undecrypted;",
+        )?;
+        for d in ["files", "outgoing", "tmp", "avatars"] {
+            clear_dir(&data_dir.join(d));
+        }
         kv_set(tx, "history_owner", user_id.as_bytes())?;
     }
     Ok(())
@@ -1451,6 +1533,31 @@ mod notification_tests {
         assert!(core.inner.lookup_user(&json!({"username": "everyone"})).is_err());
         assert!(core.inner.lookup_user(&json!({"username": "here"})).is_err());
         assert!(core.inner.lookup_user(&json!({"username": "nobody"})).is_err());
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn qr_login_approve_rejects_invalid_link_id() {
+        let dir = std::env::temp_dir().join(format!("neochat-qr-{}", uuid::Uuid::new_v4()));
+        let core = Core::open(
+            &json!({"data_dir": dir, "db_key": "ab".repeat(32), "foreground": false}),
+            Box::new(|_| {}),
+        ).unwrap();
+        assert!(valid_link_id("abc_123-XYZ"));
+        assert!(!valid_link_id("short"));
+        assert!(!valid_link_id(&"a".repeat(129)));
+        assert!(!valid_link_id("../evil/path"));
+        assert!(!valid_link_id("abcd1234?x=1"));
+        assert!(!valid_link_id("abcd1234#frag"));
+
+        let k = b64(&[1u8; 33]);
+        let a = b64(&[2u8; 32]);
+        let t = b64(&[3u8; 32]);
+        for bad in ["short", "../evil123", "valid1234?q=1", "valid1234#h"] {
+            let qr = format!("neochat-login:1:{bad}:{k}:{a}:{t}");
+            assert!(core.inner.qr_login_approve(&json!({"qr": qr})).is_err(), "{bad}");
+        }
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -7,7 +7,7 @@
 #include <QVBoxLayout>
 
 EmailVerification::EmailVerification(bool registration, const QString &server, QWidget *parent)
-    : QWidget(parent), m_registration(registration), m_server(server)
+    : QWidget(parent), m_registration(registration), m_server(Core::allowTestServer() ? server : QString())
 {
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(0,0,0,0); layout->setSpacing(10);
@@ -43,7 +43,7 @@ void EmailVerification::send()
     if (m_sent.isValid() && m_sent.elapsed()<60000) { m_info->setText(QStringLiteral("Повторная отправка доступна через минуту после предыдущего письма.")); return; }
     setBusy(true);
     QJsonObject params{{"email",m_address->text().trimmed()}};
-    if (!m_server.isEmpty()) params["server"]=m_server;
+    if (Core::allowTestServer() && !m_server.isEmpty()) params["server"]=m_server;
     Core::instance()->call(m_registration ? "registration_email_start" : "email_start",params,this,[this](const QJsonValue &value,const CoreError &error) {
         setBusy(false);
         if (!error.ok()) { m_info->setText(error.message); return; }
@@ -60,7 +60,7 @@ void EmailVerification::refresh()
     if (m_busy || m_ticket.isEmpty()) return;
     setBusy(true);
     QJsonObject params{{"ticket",m_ticket}};
-    if (!m_server.isEmpty()) params["server"]=m_server;
+    if (Core::allowTestServer() && !m_server.isEmpty()) params["server"]=m_server;
     Core::instance()->call(m_registration ? "registration_email_status" : "email_status",params,this,[this](const QJsonValue &value,const CoreError &error) {
         setBusy(false);
         if (!error.ok()) { m_info->setText(error.message); return; }

@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -90,11 +91,13 @@ func main() {
 		hs := &http.Server{
 			Addr:              env("NEOCHAT_LISTEN", "127.0.0.1:8090"),
 			Handler:           srv,
+			BaseContext:       func(net.Listener) context.Context { return ctx },
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       120 * time.Second,
 		}
 		go func() {
 			<-ctx.Done()
+			srv.Close()
 			sctx, c := context.WithTimeout(context.Background(), 10*time.Second)
 			defer c()
 			hs.Shutdown(sctx)

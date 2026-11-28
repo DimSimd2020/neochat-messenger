@@ -65,6 +65,15 @@ void dropPasted(const QString &path)
         QFileInfo(path).dir().removeRecursively();
 }
 
+void cleanupStalePasteDirs(const QDateTime &cutoffUtc)
+{
+    const QDir tmp(QDir::tempPath());
+    for (const QFileInfo &info : tmp.entryInfoList({QStringLiteral("neochat-paste-*")}, QDir::Dirs | QDir::NoDotAndDotDot)) {
+        if (info.lastModified().toUTC() <= cutoffUtc)
+            QDir(info.absoluteFilePath()).removeRecursively();
+    }
+}
+
 QString participants(int n)
 {
     const int m10 = n % 10, m100 = n % 100;
@@ -577,6 +586,8 @@ protected:
 
 MainWindow::MainWindow()
 {
+    const QDateTime startupCutoff = QDateTime::currentDateTimeUtc();
+    QThreadPool::globalInstance()->start([startupCutoff] { cleanupStalePasteDirs(startupCutoff); });
     setWindowTitle(QStringLiteral("NeoChat"));
     setMinimumSize(480, 600);
     auto *central = new QWidget;
@@ -593,12 +604,23 @@ MainWindow::MainWindow()
     setCentralWidget(central);
     connect(m_updateBar->action, &QAbstractButton::clicked, this, [this] {
         // msiexec replaces the running build; the installer starts NeoChat again (LAUNCHAPP).
-        if (m_updatePath.isEmpty()
-            || !QProcess::startDetached("msiexec", {"/i", QDir::toNativeSeparators(m_updatePath), "/passive", "LAUNCHAPP=1"})) {
+#ifdef Q_OS_WIN
+        wchar_t sysDir[MAX_PATH];
+        const UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
+        const QString msiexec = (sysLen > 0 && sysLen < MAX_PATH)
+            ? QString::fromWCharArray(sysDir, int(sysLen)) + QStringLiteral("\\msiexec.exe")
+            : QString();
+        if (msiexec.isEmpty() || m_updatePath.isEmpty()
+            || !m_updatePath.endsWith(QLatin1String(".msi"), Qt::CaseInsensitive)
+            || !QFileInfo(m_updatePath).isFile()
+            || !QProcess::startDetached(msiexec, {QStringLiteral("/i"), QDir::toNativeSeparators(m_updatePath), QStringLiteral("/passive"), QStringLiteral("LAUNCHAPP=1")})) {
             toast(QStringLiteral("Не удалось запустить установку обновления"));
             return;
         }
         QApplication::quit();
+#else
+        toast(QStringLiteral("Не удалось запустить установку обновления"));
+#endif
     });
     // First check shortly after start, then every hour.
     auto *updateTimer = new QTimer(this);
@@ -791,9 +813,17 @@ MainWindow::MainWindow()
             const QString dir = QDir::tempPath() + "/neochat-paste-" + QUuid::createUuid().toString(QUuid::WithoutBraces);
             const QString path = dir + QStringLiteral("/Изображение.png");
             const bool ok = QDir().mkpath(dir) && image.save(path, "PNG");
-            if (!guard) return;
+            if (!ok)
+                dropPasted(path);
+            if (!guard) {
+                dropPasted(path);
+                return;
+            }
             QMetaObject::invokeMethod(guard, [guard, path, ok] {
-                if (!guard) return;
+                if (!guard) {
+                    dropPasted(path);
+                    return;
+                }
                 if (!ok) return guard->toast(QStringLiteral("Не удалось вставить изображение"));
                 guard->attachDialog({path}, true);
             }, Qt::QueuedConnection);
@@ -909,17 +939,25 @@ void MainWindow::checkUpdate(bool manual)
             toast(QStringLiteral("Обновление уже скачано: нажмите «Перезапустить» вверху окна"));
         return;
     }
+    if (m_updateBusy) {
+        if (manual)
+            toast(QStringLiteral("Проверка обновлений уже выполняется…"));
+        return;
+    }
+    m_updateBusy = true;
     const QString channel = QSettings().value(QStringLiteral("updates/channel")).toString() == QLatin1String("beta")
                                  ? QStringLiteral("beta")
                                  : QStringLiteral("stable");
     const QJsonObject p{{"platform", "windows"}, {"version", QStringLiteral(NEOCHAT_VERSION)}, {"channel", channel}};
     Core::instance()->call("check_update", p, this, [this, p, manual](const QJsonValue &v, const CoreError &e) {
         if (!e.ok()) {
+            m_updateBusy = false;
             if (manual)
                 toast(e.message);
             return;
         }
         if (!v.toObject().value("available").toBool()) {
+            m_updateBusy = false;
             if (manual)
                 toast(QStringLiteral("Установлена последняя версия ") + QStringLiteral(NEOCHAT_VERSION_LABEL));
             return;
@@ -927,6 +965,7 @@ void MainWindow::checkUpdate(bool manual)
         if (manual)
             toast(QStringLiteral("Скачиваем обновление…"));
         Core::instance()->call("download_update", p, this, [this](const QJsonValue &v, const CoreError &e) {
+            m_updateBusy = false;
             if (!e.ok())
                 return;
             const QJsonObject o = v.toObject();
@@ -1529,8 +1568,10 @@ void MainWindow::editText(const QString &id, const QString &text)
 
 void MainWindow::attachDialog(const QStringList &paths, bool photos)
 {
-    if (m_current.isEmpty() || paths.isEmpty() || !m_current.value("can_media").toBool())
+    if (m_current.isEmpty() || paths.isEmpty() || !m_current.value("can_media").toBool()) {
+        for (const QString &p : paths) dropPasted(p);
         return;
+    }
     dialogs::sendAttachments(host(), paths, photos,
                              [this](const QStringList &chosen, bool asPhotos, const QString &caption, bool spoiler, bool once) { sendFiles(chosen, asPhotos, caption, spoiler, once); },
                              [paths] { for (const QString &p : paths) dropPasted(p); });
@@ -1538,10 +1579,14 @@ void MainWindow::attachDialog(const QStringList &paths, bool photos)
 
 void MainWindow::sendFiles(const QStringList &paths, bool photos, const QString &caption, bool spoiler, bool once)
 {
-    if (m_current.isEmpty())
+    if (m_current.isEmpty()) {
+        for (const QString &p : paths) dropPasted(p);
         return;
-    if (m_files.size() + paths.size() > 100)
+    }
+    if (m_files.size() + paths.size() > 100) {
+        for (const QString &p : paths) dropPasted(p);
         return toast(QStringLiteral("Можно прикрепить до 100 файлов за раз. Дождитесь подготовки текущих вложений"));
+    }
     // The caption belongs to the first file of the set.
     bool first = true;
     for (const auto &path : paths) {
@@ -1601,6 +1646,7 @@ void MainWindow::sendNextFile()
             }, never);
             if (!done.ok) {
                 dropPasted(packed);
+                dropPasted(origin);
                 if (guard)
                     QMetaObject::invokeMethod(guard, [guard, error = done.error] {
                         if (!guard) return;
@@ -1617,22 +1663,34 @@ void MainWindow::sendNextFile()
             } else {
                 dropPasted(packed);
             }
-            const videoinfo::Info clip = videoinfo::read(path);
-            if (!clip.thumb.isEmpty())
-                p["thumb"] = clip.thumb;
-            if (!clip.size.isEmpty()) {
-                p["width"] = clip.size.width();
-                p["height"] = clip.size.height();
+            if (!file.value("once").toBool()) {
+                const videoinfo::Info clip = videoinfo::read(path);
+                if (!clip.thumb.isEmpty())
+                    p["thumb"] = clip.thumb;
+                if (!clip.size.isEmpty()) {
+                    p["width"] = clip.size.width();
+                    p["height"] = clip.size.height();
+                }
+                if (clip.durationMs > 0)
+                    p["duration"] = clip.durationMs;
             }
-            if (clip.durationMs > 0)
-                p["duration"] = clip.durationMs;
         }
-        if (guard) QMetaObject::invokeMethod(guard, [guard, p] {
-            if (!guard) return;
+        if (!guard) {
+            dropPasted(p.value("path").toString());
+            dropPasted(origin);
+            return;
+        }
+        QMetaObject::invokeMethod(guard, [guard, p, origin] {
+            if (!guard) {
+                dropPasted(p.value("path").toString());
+                dropPasted(origin);
+                return;
+            }
             const QString account = p.value("_account_id").toString();
-            if (account != Core::instance()->accountId()) { dropPasted(p.value("path").toString()); return; }
-            Core::instance()->call("send_file", p, guard, [guard, account, path = p.value("path").toString()](const QJsonValue &, const CoreError &e) {
+            if (account != Core::instance()->accountId()) { dropPasted(p.value("path").toString()); dropPasted(origin); return; }
+            Core::instance()->call("send_file", p, guard, [guard, account, path = p.value("path").toString(), origin](const QJsonValue &, const CoreError &e) {
                 dropPasted(path);
+                dropPasted(origin);
                 if (!guard || account != Core::instance()->accountId()) return;
                 if (!e.ok()) guard->toast(e.message);
                 guard->sendNextFile();

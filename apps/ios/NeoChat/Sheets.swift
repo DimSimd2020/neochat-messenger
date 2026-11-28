@@ -543,14 +543,28 @@ final class SettingsViewController: SheetViewController {
             SwitchRow("photo", "Автозагрузка фото", on: Prefs.autoload) { Prefs.set("autoload", $0) },
         ])
 
-        let cache = NavRow("trash", "Очистить кэш", value: sizeOf(cacheDirs())) {}
+        let cache = NavRow("trash", "Очистить кэш", value: "…") {}
+        let dirs = cacheDirs()
+        DispatchQueue.global(qos: .utility).async { [weak cache] in
+            let text = SettingsViewController.sizeOf(dirs)
+            DispatchQueue.main.async { cache?.value.text = text }
+        }
         cache.addAction(UIAction { [weak self, weak cache] _ in
-            for d in self?.cacheDirs() ?? [] {
-                for f in (try? FileManager.default.contentsOfDirectory(at: d, includingPropertiesForKeys: nil)) ?? [] { try? FileManager.default.removeItem(at: f) }
-            }
+            guard let self else { return }
+            let dirs = self.cacheDirs()
             Photos.cache.removeAllObjects()
-            cache?.value.text = self?.sizeOf(self?.cacheDirs() ?? [])
-            self?.toast("Кэш очищен")
+            DispatchQueue.global(qos: .utility).async { [weak self, weak cache] in
+                for d in dirs {
+                    for f in (try? FileManager.default.contentsOfDirectory(at: d, includingPropertiesForKeys: nil)) ?? [] {
+                        try? FileManager.default.removeItem(at: f)
+                    }
+                }
+                let text = SettingsViewController.sizeOf(dirs)
+                DispatchQueue.main.async {
+                    cache?.value.text = text
+                    self?.toast("Кэш очищен")
+                }
+            }
         }, for: .touchUpInside)
         let restore = NavRow("clock.arrow.circlepath", "Восстановить переписку") { [weak self] in
             self?.toast("Проверяем зашифрованную копию переписки…")
@@ -582,6 +596,7 @@ final class SettingsViewController: SheetViewController {
             NavRow("arrow.down.circle", "Проверить обновления") { [weak self] in
                 (self?.view.window?.rootViewController as? RootViewController)?.checkUpdate(manual: true)
             },
+            NavRow("doc.text", "Лицензии") { [weak self] in self?.push(LicensesViewController()) },
         ])
 
         let logout = PillButton("Выйти из аккаунта", primary: false)
@@ -605,7 +620,7 @@ final class SettingsViewController: SheetViewController {
         [FileManager.default.temporaryDirectory] + FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
     }
 
-    private func sizeOf(_ dirs: [URL]) -> String {
+    private static func sizeOf(_ dirs: [URL]) -> String {
         var total: Int64 = 0
         for d in dirs {
             let e = FileManager.default.enumerator(at: d, includingPropertiesForKeys: [.fileSizeKey])
@@ -617,11 +632,17 @@ final class SettingsViewController: SheetViewController {
         return String(format: "%.1f МБ", Double(total) / 1048576).replacingOccurrences(of: ".", with: ",")
     }
 
-    /// Turning a lock on asks the system once and keeps the app open; turning it off needs no question.
+    /// Turning a lock on or off asks the system to confirm.
     private func setLock(_ key: String, _ on: Bool, _ row: SwitchRow?) {
-        guard on else { return Prefs.set(key, false) }
-        AppLock.enable(key, from: self) { ok in
-            if !ok { row?.toggle.setOn(false, animated: true) }
+        if on {
+            AppLock.enable(key, from: self) { ok in
+                if !ok { row?.toggle.setOn(false, animated: true) }
+            }
+        } else {
+            AppLock.confirm("Подтвердите, чтобы выключить защиту") { ok in
+                if ok { Prefs.set(key, false) }
+                else { row?.toggle.setOn(true, animated: true) }
+            }
         }
     }
 
@@ -1237,5 +1258,46 @@ final class AttachViewController: SheetViewController {
             preview.addArrangedSubview(row)
         }
         if files.count > 4 { preview.addArrangedSubview(label("и ещё \(files.count - 4)", 13, color: Theme.muted)) }
+    }
+}
+
+final class LicensesViewController: SheetViewController {
+    private let textView = UITextView()
+    private let tabs = UISegmentedControl(items: ["Уведомления", "AGPL-3.0"])
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "Лицензии и исходный код"
+        tabs.selectedSegmentIndex = 0
+        tabs.addAction(UIAction { [weak self] _ in self?.loadSelected() }, for: .valueChanged)
+        stack.addArrangedSubview(tabs)
+
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.backgroundColor = Theme.glass
+        textView.textColor = Theme.text
+        textView.font = UIFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        textView.layer.cornerRadius = 14
+        textView.layer.cornerCurve = .continuous
+        textView.textContainerInset = UIEdgeInsets(top: 12, left: 10, bottom: 12, right: 10)
+        textView.heightAnchor.constraint(greaterThanOrEqualToConstant: 420).isActive = true
+        stack.addArrangedSubview(textView)
+        loadSelected()
+    }
+
+    private func loadSelected() {
+        let showLicense = tabs.selectedSegmentIndex == 1
+        textView.text = "Загрузка…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let url = showLicense
+                ? Bundle.main.url(forResource: "LICENSE", withExtension: nil)
+                : Bundle.main.url(forResource: "THIRD_PARTY_NOTICES", withExtension: "txt")
+            let text = url.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "Не удалось загрузить текст лицензии."
+            DispatchQueue.main.async {
+                guard let self, (self.tabs.selectedSegmentIndex == 1) == showLicense else { return }
+                self.textView.text = text
+                self.textView.setContentOffset(.zero, animated: false)
+            }
+        }
     }
 }

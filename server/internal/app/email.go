@@ -89,6 +89,9 @@ func (s *Server) startEmail(w http.ResponseWriter, r *http.Request, a *authCtx) 
 				return err
 			}
 		}
+		if _, err := tx.Exec(r.Context(), `UPDATE email_links SET consumed_at=now() WHERE email=$1 AND consumed_at IS NULL`, email); err != nil {
+			return err
+		}
 		_, err := tx.Exec(r.Context(), `INSERT INTO email_links(id,email,user_id,device_id,ticket_hash,link_hash,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7)`, id, email, owner, device, emailHash(ticket), emailHash(link), expires)
 		return err
 	})

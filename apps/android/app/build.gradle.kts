@@ -18,6 +18,11 @@ val testInstallerPermission = providers.gradleProperty("NEOCHAT_TEST_INSTALL_PER
 // Alpha checks are enabled by default and can be disabled in a separate test build.
 val disableAlphaUpdates = providers.gradleProperty("NEOCHAT_DISABLE_ALPHA").orNull == "true"
 
+val copyLicenseAssets by tasks.registering(Copy::class) {
+    from("${rootDir}/../../LICENSE", "${rootDir}/../../THIRD_PARTY_NOTICES.txt", "${rootDir}/../../core/fonts/OFL-XITS.txt")
+    into(layout.buildDirectory.dir("generated/licenseAssets/licenses"))
+}
+
 android {
     namespace = "app.neochat"
     compileSdk = 35
@@ -75,8 +80,13 @@ android {
 
     // Animated emoji sprite sheets are shared by all three apps from the repository root.
     sourceSets.getByName("main").assets.srcDir("${rootDir}/../../assets")
+    sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/licenseAssets"))
 
     packaging { jniLibs { useLegacyPackaging = false } }
+}
+
+tasks.named("preBuild") {
+    dependsOn(copyLicenseAssets)
 }
 
 dependencies {

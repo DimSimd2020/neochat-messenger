@@ -18,6 +18,7 @@ final class Core {
     static let shared = Core()
 
     private var handle: UnsafeMutableRawPointer?
+    var isOpen: Bool { handle != nil }
     private let queue = DispatchQueue(label: "app.neochat.core", qos: .userInitiated, attributes: .concurrent)
     private let limit = DispatchSemaphore(value: 4)
     private let accountLock = NSLock()
@@ -135,8 +136,14 @@ enum DbKey {
         ]
         var item: CFTypeRef?
         let st = SecItemCopyMatching(query as CFDictionary, &item)
-        if st == errSecSuccess, let data = item as? Data, data.count == 32 {
+        if st == errSecSuccess {
+            guard let data = item as? Data, data.count == 32 else {
+                throw CoreError(code: "storage", message: "Хранилище ключей повреждено")
+            }
             return data.map { String(format: "%02x", $0) }.joined()
+        }
+        guard st == errSecItemNotFound else {
+            throw CoreError(code: "storage", message: "Хранилище ключей временно недоступно")
         }
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
@@ -149,7 +156,6 @@ enum DbKey {
             kSecValueData as String: Data(bytes),
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        SecItemDelete(query.filter { $0.key != kSecReturnData as String && $0.key != kSecMatchLimit as String } as CFDictionary)
         guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else {
             throw CoreError(code: "storage", message: "Не удалось сохранить ключ хранилища")
         }

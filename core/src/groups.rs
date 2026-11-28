@@ -27,6 +27,7 @@ pub struct Rights {
     pub kind: String,
     pub owner: Option<String>,
     pub admins: Vec<String>,
+    pub members: Vec<String>,
     pub settings: Value,
 }
 
@@ -68,7 +69,7 @@ fn sorted(v: &[String]) -> Vec<String> {
 /// Checks that `next` may follow `prev` given who signed it.
 fn check_transition(prev: &GroupState, next: &GroupState) -> Result<()> {
     let bad = |m: &str| Err(Error::Crypto(m.into()));
-    if next.group_id != prev.group_id || next.owner_id != prev.owner_id || next.channel != prev.channel {
+    if next.group_id != prev.group_id || next.owner_id != prev.owner_id || next.channel != prev.channel || next.revision <= prev.revision {
         return bad("Состояние группы не продолжает предыдущее");
     }
     let signer = &next.signer_id;
@@ -91,9 +92,9 @@ fn check_transition(prev: &GroupState, next: &GroupState) -> Result<()> {
 
 /// Rights from an open connection (callers inside a transaction cannot lock the db again).
 pub fn rights_in(conn: &rusqlite::Connection, conv: &str) -> Result<Rights> {
-    let (kind, owner, admins, settings): (String, Option<String>, String, String) = conn
-            .query_row("SELECT kind, owner_id, admins, settings FROM conversations WHERE id=?1", [conv], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    let (kind, owner, admins, members, settings): (String, Option<String>, String, String, String) = conn
+            .query_row("SELECT kind, owner_id, admins, members, settings FROM conversations WHERE id=?1", [conv], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })
             .optional()?
             .ok_or_else(|| Error::Invalid("Беседа не найдена".into()))?;
@@ -101,19 +102,28 @@ pub fn rights_in(conn: &rusqlite::Connection, conv: &str) -> Result<Rights> {
         kind,
         owner,
         admins: serde_json::from_str(&admins).unwrap_or_default(),
+        members: serde_json::from_str(&members).unwrap_or_default(),
         settings: serde_json::from_str(&settings).unwrap_or(json!({})),
     })
 }
 
 /// Content a sender had no right to post is dropped (the server sees only ciphertext).
 pub fn may_post(conn: &rusqlite::Connection, conv: &str, sender: &str, kind: &str) -> bool {
-    let Ok(r) = rights_in(conn, conv) else { return true };
+    let Ok(r) = rights_in(conn, conv) else { return false };
+    if !r.members.iter().any(|m| m == sender) {
+        return false;
+    }
     match kind {
         "text" => r.can_post(sender),
         "file" | "story" => r.can_media(sender),
         "poll" => r.can_polls(sender),
         "service" => r.kind == "group" && r.is_admin(sender),
-        _ => true,
+        "group_update" => r.can_info(sender) || r.is_admin(sender),
+        "pin" => r.kind == "direct" || r.is_admin(sender),
+        "poll_vote" | "poll_close" => r.kind == "group" || r.kind == "channel",
+        "story_change" | "story_feedback" => r.kind == "direct",
+        "reaction" | "delete" | "edit" | "receipt" | "call" => true,
+        _ => false,
     }
 }
 
@@ -543,10 +553,10 @@ impl Inner {
 mod tests {
     use super::*;
 
-    fn st(signer: &str, owner: &str, members: &[&str], admins: &[&str]) -> GroupState {
+    fn st_rev(revision: u64, signer: &str, owner: &str, members: &[&str], admins: &[&str]) -> GroupState {
         GroupState {
             group_id: "00000000-0000-0000-0000-000000000001".into(),
-            revision: 1,
+            revision,
             prev_hash: [0; 32],
             owner_id: owner.into(),
             members: members.iter().map(|m| m.to_string()).collect(),
@@ -558,14 +568,70 @@ mod tests {
 
     #[test]
     fn admin_rights_in_state_chain() {
-        let prev = st("o", "o", &["o", "a", "b", "c"], &["a"]);
+        let prev = st_rev(1, "o", "o", &["o", "a", "b", "c"], &["a"]);
         // An admin may remove an ordinary member.
-        assert!(check_transition(&prev, &st("a", "o", &["o", "a", "b"], &["a"])).is_ok());
+        assert!(check_transition(&prev, &st_rev(2, "a", "o", &["o", "a", "b"], &["a"])).is_ok());
+        // Revision must strictly increase (even for the owner).
+        assert!(check_transition(&prev, &st_rev(1, "o", "o", &["o", "a", "b"], &["a"])).is_err());
+        assert!(check_transition(&prev, &st_rev(1, "a", "o", &["o", "a", "b"], &["a"])).is_err());
         // ...but not the owner, not change admins, and a member cannot sign.
-        assert!(check_transition(&prev, &st("a", "o", &["a", "b", "c"], &["a"])).is_err());
-        assert!(check_transition(&prev, &st("a", "o", &["o", "a", "b", "c"], &["a", "b"])).is_err());
-        assert!(check_transition(&prev, &st("b", "o", &["o", "a", "b"], &["a"])).is_err());
-        // The owner may do anything.
-        assert!(check_transition(&prev, &st("o", "o", &["o", "b"], &["b"])).is_ok());
+        assert!(check_transition(&prev, &st_rev(2, "a", "o", &["a", "b", "c"], &["a"])).is_err());
+        assert!(check_transition(&prev, &st_rev(2, "a", "o", &["o", "a", "b", "c"], &["a", "b"])).is_err());
+        assert!(check_transition(&prev, &st_rev(2, "b", "o", &["o", "a", "b"], &["a"])).is_err());
+        // The owner may do anything when advancing revision.
+        assert!(check_transition(&prev, &st_rev(2, "o", "o", &["o", "b"], &["b"])).is_ok());
+    }
+
+    #[test]
+    fn may_post_fails_closed_and_enforces_membership() {
+        let dir = std::env::temp_dir().join(format!("neochat-groups-{}", uuid::Uuid::new_v4()));
+        let core = crate::engine::Core::open(
+            &json!({"data_dir": dir, "db_key": "ab".repeat(32), "foreground": false}),
+            Box::new(|_| {}),
+        ).unwrap();
+        let db = core.inner.db();
+        // Unknown conversation fails closed.
+        assert!(!may_post(&db.conn, "missing-conv", "alice", "text"));
+        assert!(!may_post(&db.conn, "missing-conv", "alice", "reaction"));
+
+        // Direct chat: members ok, non-members rejected for messages and controls.
+        db.conn.execute(
+            "INSERT INTO conversations(id, kind, members) VALUES ('dm1', 'direct', '[\"alice\",\"bob\"]')",
+            [],
+        ).unwrap();
+        assert!(may_post(&db.conn, "dm1", "alice", "text"));
+        assert!(may_post(&db.conn, "dm1", "bob", "pin"));
+        assert!(!may_post(&db.conn, "dm1", "eve", "text"));
+        assert!(!may_post(&db.conn, "dm1", "eve", "reaction"));
+        assert!(!may_post(&db.conn, "dm1", "eve", "delete"));
+        assert!(!may_post(&db.conn, "dm1", "eve", "edit"));
+
+        // Group chat with members_can_send=false: member cannot post text or group_update, can react; non-member blocked.
+        db.conn.execute(
+            "INSERT INTO conversations(id, kind, owner_id, admins, members, settings)
+             VALUES ('g1', 'group', 'owner', '[\"admin\"]', '[\"owner\",\"admin\",\"member\"]', '{\"members_can_send\":false,\"members_can_info\":false}')",
+            [],
+        ).unwrap();
+        assert!(may_post(&db.conn, "g1", "owner", "service"));
+        assert!(may_post(&db.conn, "g1", "admin", "group_update"));
+        assert!(!may_post(&db.conn, "g1", "member", "text"));
+        assert!(!may_post(&db.conn, "g1", "member", "group_update"));
+        assert!(may_post(&db.conn, "g1", "member", "reaction"));
+        assert!(!may_post(&db.conn, "g1", "outsider", "reaction"));
+        assert!(!may_post(&db.conn, "g1", "outsider", "service"));
+
+        // Saved Messages (channel of 1): owner/member can post text/file/group_update.
+        db.conn.execute(
+            "INSERT INTO conversations(id, kind, owner_id, admins, members, saved) VALUES ('saved1', 'channel', 'alice', '[]', '[\"alice\"]', 1)",
+            [],
+        ).unwrap();
+        assert!(may_post(&db.conn, "saved1", "alice", "text"));
+        assert!(may_post(&db.conn, "saved1", "alice", "file"));
+        assert!(may_post(&db.conn, "saved1", "alice", "group_update"));
+        assert!(!may_post(&db.conn, "saved1", "bob", "text"));
+
+        drop(db);
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

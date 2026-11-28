@@ -10,6 +10,8 @@ extern "C" {
 
 namespace {
 
+bool g_allowTestServer = false;
+
 void onEvent(void *ctx, const char *json)
 {
     auto *self = static_cast<Core *>(ctx);
@@ -30,6 +32,16 @@ Core *Core::instance()
     return core;
 }
 
+void Core::setAllowTestServer(bool allow)
+{
+    g_allowTestServer = allow;
+}
+
+bool Core::allowTestServer()
+{
+    return g_allowTestServer;
+}
+
 Core::Core()
 {
     m_pool.setMaxThreadCount(4);
@@ -45,7 +57,7 @@ bool Core::open(const QString &dataDir, const QString &dbKeyHex, QString *error)
     QJsonObject cfg{{"data_dir", dataDir}, {"db_key", dbKeyHex}, {"foreground", true}};
     const QByteArray machine = QSysInfo::machineUniqueId();
     if (!machine.isEmpty())
-        cfg.insert("installation_id", QString::fromLatin1("windows:" + machine + ":" + qgetenv("USERDOMAIN") + ":" + qgetenv("USERNAME")));
+        cfg.insert("installation_id", QStringLiteral("windows:%1:%2:%3").arg(QString::fromLatin1(machine), qEnvironmentVariable("USERDOMAIN"), qEnvironmentVariable("USERNAME")));
     char *err = nullptr;
     m_core = nc_open(toJson(cfg).constData(), &onEvent, this, &err);
     if (!m_core) {

@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -185,7 +186,10 @@ func (s *Server) argonKey(ctx context.Context, pw, salt []byte, t, m uint32) ([]
 	return argon2.IDKey(pw, salt, t, m, 1, 32), nil
 }
 
-var dummyHash string
+var (
+	dummyHash     string
+	dummyHashOnce sync.Once
+)
 
 // ---- tokens ----
 
@@ -300,6 +304,21 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	rev, err := validateRoster(&req.Roster)
 	if err != nil || rev != 1 {
 		s.fail(w, r, errf(400, "bad_request", "Некорректный список устройств"))
+		return
+	}
+	if len(req.EmailTicket) != 43 {
+		s.fail(w, r, errf(400, "email_required", "Для регистрации подтвердите электронную почту"))
+		return
+	}
+	var ticketOK bool
+	if err := s.db.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM email_links
+		WHERE ticket_hash=$1 AND user_id IS NULL AND sent_at IS NOT NULL AND confirmed_at IS NOT NULL AND consumed_at IS NULL AND expires_at>now())`,
+		emailHash(req.EmailTicket)).Scan(&ticketOK); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if !ticketOK {
+		s.fail(w, r, errf(400, "email_required", "Для регистрации подтвердите электронную почту"))
 		return
 	}
 	pwHash, err := s.hashPassword(r.Context(), req.Password)
@@ -426,7 +445,9 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	invalid := errf(401, "invalid_refresh", "Сессия истекла, войдите снова")
 	var out tokensOut
+	var revokedFamily string
 	err := s.inTx(r.Context(), func(tx pgx.Tx) error {
+		revokedFamily = ""
 		var id, deviceID, userID, family string
 		var replacedBy *string
 		var replacedAt, revokedAt, devRevoked *time.Time
@@ -451,6 +472,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					return err
 				}
+				revokedFamily = family
 				return errCommitThen(invalid)
 			}
 			if _, err := tx.Exec(r.Context(), `UPDATE sessions SET revoked_at=now() WHERE id=$1`, *replacedBy); err != nil {
@@ -468,6 +490,9 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	var ct *commitThen
 	if errors.As(err, &ct) {
 		err = ct.err
+		if revokedFamily != "" {
+			s.hub.disconnectFamily(revokedFamily)
+		}
 	}
 	if err != nil {
 		s.fail(w, r, err)
@@ -495,6 +520,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, a *authCtx
 		s.fail(w, r, err)
 		return
 	}
+	s.hub.disconnectSession(a.SessionID)
 	w.WriteHeader(204)
 }
 
@@ -520,7 +546,11 @@ func (s *Server) handleRecoverPrepare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Username = strings.ToLower(strings.TrimSpace(req.Username))
-	if len(req.RecoverySecret) != 32 || !s.limits.allow("recover-prepare-ip:"+clientIP(r), 10, time.Hour) || !s.limits.allow("recover-prepare-user:"+req.Username, 5, time.Hour) {
+	if len(req.RecoverySecret) != 32 {
+		s.fail(w, r, errBadRequest)
+		return
+	}
+	if !s.limits.allow("recover-prepare-ip:"+clientIP(r), 10, time.Hour) || !s.limits.allow("recover-prepare-user:"+req.Username, 5, time.Hour) {
 		s.fail(w, r, errRateLimited(time.Minute))
 		return
 	}
@@ -611,15 +641,45 @@ func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	invalid := errf(401, "invalid_recovery", "Неверное имя пользователя или аварийный код восстановления")
+	var preStored, preAccountKey, preRecoveryBackup []byte
+	var preRosterRev int64
+	err = s.db.QueryRow(r.Context(), `SELECT recovery_hash, recovery_backup, account_identity_key, roster_revision FROM users WHERE username=$1`, req.Username).
+		Scan(&preStored, &preRecoveryBackup, &preAccountKey, &preRosterRev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		s.fail(w, r, invalid)
+		return
+	}
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	preGot := sha256.Sum256(req.RecoverySecret)
+	if subtle.ConstantTimeCompare(preGot[:], preStored) != 1 {
+		s.fail(w, r, invalid)
+		return
+	}
+	if len(preRecoveryBackup) == 0 {
+		s.fail(w, r, errf(409, "recovery_backup_missing", "Сначала войдите на устройстве, где аккаунт ещё открыт, и сохраните новый код восстановления"))
+		return
+	}
+	if subtle.ConstantTimeCompare(req.AccountIdentityKey, preAccountKey) != 1 {
+		s.fail(w, r, errf(400, "bad_request", "Ключ восстановленной личности не совпадает с аккаунтом"))
+		return
+	}
+	if rev <= preRosterRev {
+		s.fail(w, r, errf(409, "roster_revision_conflict", "Список устройств устарел, обновите его"))
+		return
+	}
 	pwHash, err := s.hashPassword(r.Context(), req.NewPassword)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	invalid := errf(401, "invalid_recovery", "Неверное имя пользователя или аварийный код восстановления")
 	var out tokensOut
 	var oldDevices, notify []string
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
+		oldDevices, notify = nil, nil
 		var userID string
 		var stored, accountKey, recoveryBackup []byte
 		var rosterRev int64
@@ -663,6 +723,15 @@ func (s *Server) handleRecover(w http.ResponseWriter, r *http.Request) {
 		if _, err := tx.Exec(r.Context(), `DELETE FROM one_time_prekeys WHERE device_id IN (SELECT id FROM devices WHERE user_id=$1)`, userID); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(r.Context(), `DELETE FROM push_tokens WHERE device_id IN (SELECT id FROM devices WHERE user_id=$1)`, userID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(r.Context(), `DELETE FROM login_codes WHERE user_id=$1`, userID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(r.Context(), `DELETE FROM password_resets WHERE user_id=$1`, userID); err != nil {
+			return err
+		}
 		_, err = tx.Exec(r.Context(), `UPDATE users SET password_salt=username, password_hash=$2, roster_revision=$3, roster_blob=$4, roster_sig=$5, recovery_hash=$6, key_backup=$7, recovery_backup=$8 WHERE id=$1`,
 			userID, pwHash, rev, req.Roster.Blob, req.Roster.Signature, req.RecoveryHash, req.KeyBackup, req.RecoveryBackup)
 		if err != nil {
@@ -695,6 +764,7 @@ type authCtx struct {
 	UserID    string
 	DeviceID  string
 	SessionID string
+	Family    string
 	Primary   bool
 }
 
@@ -707,9 +777,9 @@ func (s *Server) authed(h func(http.ResponseWriter, *http.Request, *authCtx)) ht
 		}
 		a := &authCtx{}
 		var lastSeen time.Time
-		err := s.db.QueryRow(r.Context(), `SELECT s.id, d.id, d.user_id, d.is_primary, d.last_seen_at FROM sessions s JOIN devices d ON d.id=s.device_id
+		err := s.db.QueryRow(r.Context(), `SELECT s.id, s.family, d.id, d.user_id, d.is_primary, d.last_seen_at FROM sessions s JOIN devices d ON d.id=s.device_id
 			WHERE s.access_hash=$1 AND s.access_expires>now() AND s.revoked_at IS NULL AND d.revoked_at IS NULL`, tokenHash(tok)).
-			Scan(&a.SessionID, &a.DeviceID, &a.UserID, &a.Primary, &lastSeen)
+			Scan(&a.SessionID, &a.Family, &a.DeviceID, &a.UserID, &a.Primary, &lastSeen)
 		if errors.Is(err, pgx.ErrNoRows) {
 			s.fail(w, r, errUnauthorized)
 			return

@@ -5,9 +5,9 @@ name: Tests
 on:
   push:
     branches: ["main"]
-    paths: ["core/**", "server/**", ".github/workflows/tests.yml"]
+    paths: ["core/**", "server/**", "scripts/e2e.sh", ".github/workflows/tests.yml"]
   pull_request:
-    paths: ["core/**", "server/**"]
+    paths: ["core/**", "server/**", "scripts/e2e.sh", ".github/workflows/tests.yml"]
   workflow_dispatch:
 
 permissions:
@@ -34,21 +34,21 @@ jobs:
       NEOCHAT_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/neochat_test?sslmode=disable
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
 
       - name: Rust
-        run: rustup toolchain install stable --profile minimal
+        run: rustup toolchain install stable --profile minimal --component clippy
 
       # libsignal's build script generates protobufs; the runner image has no protoc.
       - name: Protobuf compiler
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -66,35 +66,17 @@ jobs:
       # The whole API suite: auth, groups, receipts, attachments and the burn of view-once media.
       - name: Server tests
         working-directory: server
-        run: go test ./... -count=1 -timeout=25m
+        run: go test -race ./... -count=1 -timeout=25m
 
-      - name: Core unit tests
+      - name: Core clippy and unit tests
         working-directory: core
-        run: cargo test --lib
-
-      # The e2e suite registers two accounts per test, and the server allows six confirmation
-      # mails per hour per IP. One fresh test server per Rust test therefore: the limiter and the
-      # schema start empty every time, which is also how the suite is run by hand.
-      - name: Core end-to-end against the test server
         run: |
-          set -uo pipefail
-          cd core
-          BIN=$(cargo test --test e2e --no-run --message-format=json 2>/dev/null \
-            | jq -r 'select(.executable != null) | .executable' | tail -n1)
-          test -n "$BIN" || { echo "e2e binary not found"; exit 1; }
-          echo "native test binary: $BIN"
-          NAMES=$("$BIN" --list --format=terse | sed -n 's/: test$//p')
-          cd ../server
-          failed=()
-          for t in $NAMES; do
-            cmd=$(jq -cn --arg b "$BIN" --arg t "$t" '[$b, $t, "--exact"]')
-            if NEOCHAT_NATIVE_TEST_COMMAND="$cmd" go test ./internal/app -run '^TestNativeEmailFlow$' -count=1 -timeout=10m >"/tmp/e2e-$t.log" 2>&1; then
-              echo "ok   $t"
-            else
-              echo "FAIL $t"
-              tail -n 25 "/tmp/e2e-$t.log"
-              failed+=("$t")
-            fi
-          done
-          echo "run: $(echo $NAMES | wc -w), failed: ${#failed[@]}"
-          test "${#failed[@]}" -eq 0
+          set -euo pipefail
+          cargo clippy --lib --tests
+          cargo test --lib
+
+      # The e2e and reinstall suites register accounts per test, and the server allows six
+      # confirmation mails per hour per IP. One fresh test server per Rust test therefore: the
+      # limiter and the schema start empty every time, which is also how the suite is run by hand.
+      - name: Core end-to-end and reinstall suites against the test server
+        run: bash scripts/e2e.sh

@@ -28,40 +28,84 @@ func nullUUID(s string) any {
 	return nil
 }
 
+const maxLimiterKeys = 100_000
+
 // limiter is a fixed-window counter per key. It lives in memory because the
 // service is a single process; a restart only resets the windows.
 type limiter struct {
 	mu   sync.Mutex
 	hits map[string]*window
+	done chan struct{}
+	once sync.Once
 }
 
 type window struct {
-	start time.Time
-	count int
+	start   time.Time
+	expires time.Time
+	count   int
 }
 
 func newLimiter() *limiter {
-	l := &limiter{hits: map[string]*window{}}
+	l := &limiter{hits: map[string]*window{}, done: make(chan struct{})}
+	t := time.NewTicker(10 * time.Minute)
 	go func() {
-		for range time.Tick(10 * time.Minute) {
-			l.mu.Lock()
-			for k, w := range l.hits {
-				if time.Since(w.start) > 2*time.Hour {
-					delete(l.hits, k)
+		defer t.Stop()
+		for {
+			select {
+			case <-l.done:
+				return
+			case now := <-t.C:
+				l.mu.Lock()
+				for k, w := range l.hits {
+					if now.After(w.expires) {
+						delete(l.hits, k)
+					}
 				}
+				l.mu.Unlock()
 			}
-			l.mu.Unlock()
 		}
 	}()
 	return l
 }
 
+func (l *limiter) close() {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		close(l.done)
+	})
+}
+
+func (l *limiter) pruneLocked(now time.Time) {
+	for k, w := range l.hits {
+		if now.After(w.expires) {
+			delete(l.hits, k)
+		}
+	}
+	if len(l.hits) < maxLimiterKeys {
+		return
+	}
+	// If active keys still fill the table, evict down to 90% capacity.
+	target := maxLimiterKeys * 9 / 10
+	for k := range l.hits {
+		delete(l.hits, k)
+		if len(l.hits) <= target {
+			break
+		}
+	}
+}
+
 func (l *limiter) allow(key string, max int, per time.Duration) bool {
+	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	w := l.hits[key]
-	if w == nil || time.Since(w.start) > per {
-		w = &window{start: time.Now()}
+	if w == nil || now.After(w.expires) {
+		if w == nil && len(l.hits) >= maxLimiterKeys {
+			l.pruneLocked(now)
+		}
+		w = &window{start: now, expires: now.Add(per)}
 		l.hits[key] = w
 	}
 	w.count++

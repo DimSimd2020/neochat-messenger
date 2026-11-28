@@ -30,6 +30,8 @@ signals:
 
 protected:
     void paintEvent(QPaintEvent *) override;
+    void showEvent(QShowEvent *e) override;
+    void hideEvent(QHideEvent *e) override;
 
 private:
     enum Mode { Login, Register, Recover, ResetRequest, ResetComplete };
@@ -38,6 +40,7 @@ private:
     void showError(const QString &text);
     void setBusy(bool busy);
     void showRecoveryCode(const QString &code);
+    void updateCaptureProtection();
     void updateQr();
     void pollQr();
 
@@ -71,6 +74,7 @@ private:
     ui::Label *m_qrState;
     QTimer *m_poll;
     bool m_qrActive = false;
+    bool m_captureProtected = false;
     int m_mode = Login;
     bool m_busy = false;
 };

@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -35,6 +37,7 @@ type Server struct {
 	hub    *hub
 	log    *slog.Logger
 	argon  chan struct{}
+	imgSem chan struct{}
 	limits *limiter
 	mux    *http.ServeMux
 }
@@ -55,14 +58,21 @@ func New(db *pgxpool.Pool, cfg Config, log *slog.Logger) *Server {
 		hub:    newHub(),
 		log:    log,
 		argon:  make(chan struct{}, cfg.ArgonParallel),
+		imgSem: make(chan struct{}, 4),
 		limits: newLimiter(),
 		mux:    http.NewServeMux(),
 	}
 	s.routes()
-	if dummyHash == "" {
+	dummyHashOnce.Do(func() {
 		dummyHash, _ = s.hashPassword(context.Background(), "neochat-timing-equalizer")
-	}
+	})
 	return s
+}
+
+// Close terminates active WebSocket connections and stops background limiters on shutdown.
+func (s *Server) Close() {
+	s.hub.closeAll()
+	s.limits.close()
 }
 
 func (s *Server) routes() {
@@ -161,6 +171,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rid := newRequestID()
 	w.Header().Set("X-Request-Id", rid)
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	ctx := context.WithValue(r.Context(), ctxRequestID{}, rid)
 	start := time.Now()
 	rec := &statusRecorder{ResponseWriter: w, status: 200}
@@ -250,13 +261,30 @@ func readJSON(w http.ResponseWriter, r *http.Request, limit int64, v any) error 
 }
 
 func clientIP(r *http.Request) string {
-	// nginx on the same host sets X-Real-IP; the service only listens on loopback.
-	if ip := r.Header.Get("X-Real-IP"); ip != "" {
-		return ip
-	}
-	host := r.RemoteAddr
-	if i := strings.LastIndexByte(host, ':'); i > 0 {
-		host = host[:i]
+	addr, host := remoteAddrIP(r.RemoteAddr)
+	// nginx on the same host sets X-Real-IP; trust it only from loopback peers.
+	if addr.IsValid() && addr.IsLoopback() {
+		if raw := strings.TrimSpace(r.Header.Get("X-Real-IP")); raw != "" {
+			if ip, err := netip.ParseAddr(raw); err == nil {
+				return ip.Unmap().String()
+			}
+		}
 	}
 	return host
+}
+
+func remoteAddrIP(remoteAddr string) (netip.Addr, string) {
+	if ap, err := netip.ParseAddrPort(remoteAddr); err == nil {
+		addr := ap.Addr().Unmap()
+		return addr, addr.String()
+	}
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		return addr, addr.String()
+	}
+	return netip.Addr{}, host
 }

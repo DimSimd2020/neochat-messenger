@@ -398,9 +398,15 @@ func lockGroup(ctx context.Context, tx pgx.Tx, id, user string) (*lockedGroup, e
 	var ownerP *string
 	var raw []byte
 	g := &lockedGroup{}
-	err := tx.QueryRow(ctx, `SELECT c.kind, c.owner_id, c.revision, c.archived, c.settings, m.role FROM conversations c
-		JOIN memberships m ON m.conversation_id=c.id AND m.user_id=$2 WHERE c.id=$1 FOR UPDATE OF c`, nullUUID(id), user).
-		Scan(&g.kind, &ownerP, &g.rev, &g.archived, &raw, &g.role)
+	err := tx.QueryRow(ctx, `SELECT kind, owner_id, revision, archived, settings FROM conversations WHERE id=$1 FOR UPDATE`, nullUUID(id)).
+		Scan(&g.kind, &ownerP, &g.rev, &g.archived, &raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, errNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	err = tx.QueryRow(ctx, `SELECT role FROM memberships WHERE conversation_id=$1 AND user_id=$2`, id, user).Scan(&g.role)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, errNotFound
 	}

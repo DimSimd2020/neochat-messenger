@@ -22,13 +22,16 @@ func fixtureEmailTicket(t *testing.T, s *Server) string {
 }
 
 type testMailbox struct {
-	mu          sync.Mutex
-	links       []string
-	fail        bool
-	reset       bool
-	actionEmail string
-	verified    map[string]bool
+	mu            sync.Mutex
+	links         []string
+	fail          bool
+	reset         bool
+	customActions bool
+	actionEmail   string
+	verified      map[string]bool
 }
+
+func (m *testMailbox) hasCustomActions() bool { return m.customActions }
 
 func (m *testMailbox) SendPasswordReset(ctx context.Context, email, link string) error {
 	m.reset = true
@@ -230,5 +233,90 @@ func TestExistingAccountEmailIsOptionalAndPrivate(t *testing.T) {
 	}
 	if _, found := profile["email"]; found {
 		t.Fatal("private email was exposed in public profile")
+	}
+}
+
+func TestCrossUserEmailLinkInvalidation(t *testing.T) {
+	s, ts, mailbox := emailTestServer(t)
+	ctx := context.Background()
+	anon := &client{t: t, base: ts.URL}
+
+	// Registration ticket for shared@example.test must be invalidated when another user starts linking it.
+	var start1 struct {
+		Ticket string `json:"ticket"`
+	}
+	if st, m := anon.do("POST", "/v1/accounts/email", map[string]string{"email": "shared@example.test"}, &start1); st != 200 {
+		t.Fatalf("start1: %d %v", st, m)
+	}
+	if _, err := s.db.Exec(ctx, `UPDATE email_links SET created_at = now() - interval '2 minutes'`); err != nil {
+		t.Fatal(err)
+	}
+	alice := register(t, s, ts, "email_alice")
+	if _, err := s.db.Exec(ctx, `UPDATE users SET email=NULL, email_verified_at=NULL WHERE id=$1`, alice.userID); err != nil {
+		t.Fatal(err)
+	}
+	if st, m := alice.do("POST", "/v1/accounts/current/email", map[string]string{"email": "shared@example.test"}, nil); st != 200 {
+		t.Fatalf("alice link start: %d %v", st, m)
+	}
+	if st, _ := anon.do("POST", "/v1/accounts/email/status", map[string]string{"ticket": start1.Ticket}, nil); st != 410 {
+		t.Fatalf("prior registration ticket survived cross-user email start: %d", st)
+	}
+
+	// And conversely, starting registration again invalidates alice's unconsumed link for the same email.
+	if _, err := s.db.Exec(ctx, `UPDATE email_links SET created_at = now() - interval '2 minutes'`); err != nil {
+		t.Fatal(err)
+	}
+	if st, m := anon.do("POST", "/v1/accounts/email", map[string]string{"email": "shared@example.test"}, nil); st != 200 {
+		t.Fatalf("start2: %d %v", st, m)
+	}
+	var aliceUnconsumed int
+	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM email_links WHERE user_id=$1 AND consumed_at IS NULL`, alice.userID).Scan(&aliceUnconsumed); err != nil {
+		t.Fatal(err)
+	}
+	if aliceUnconsumed != 0 {
+		t.Fatalf("alice's prior email_links row remained unconsumed: %d", aliceUnconsumed)
+	}
+
+	// Password reset fallback (customActions=false) must invalidate unconsumed email_links for that address.
+	bob := register(t, s, ts, "email_bob")
+	var bobEmail string
+	if err := s.db.QueryRow(ctx, `SELECT email FROM users WHERE id=$1`, bob.userID).Scan(&bobEmail); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(ctx, `UPDATE email_links SET created_at = now() - interval '2 minutes' WHERE email=$1`, bobEmail); err != nil {
+		t.Fatal(err)
+	}
+	var start3 struct {
+		Ticket string `json:"ticket"`
+	}
+	if st, m := anon.do("POST", "/v1/accounts/email", map[string]string{"email": bobEmail}, &start3); st != 200 {
+		t.Fatalf("start3: %d %v", st, m)
+	}
+	if st, _ := anon.do("POST", "/v1/accounts/password-reset/request", map[string]string{"login": bobEmail}, nil); st != 200 {
+		t.Fatalf("reset request: %d", st)
+	}
+	if st, _ := anon.do("POST", "/v1/accounts/email/status", map[string]string{"ticket": start3.Ticket}, nil); st != 410 {
+		t.Fatalf("unconsumed email link survived fallback password reset: %d", st)
+	}
+
+	// With customActions=true, password reset does not consume email_links.
+	mailbox.customActions = true
+	if _, err := s.db.Exec(ctx, `UPDATE email_links SET created_at = now() - interval '2 minutes'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(ctx, `UPDATE password_resets SET created_at = now() - interval '2 minutes'`); err != nil {
+		t.Fatal(err)
+	}
+	var start4 struct {
+		Ticket string `json:"ticket"`
+	}
+	if st, m := anon.do("POST", "/v1/accounts/email", map[string]string{"email": bobEmail}, &start4); st != 200 {
+		t.Fatalf("start4: %d %v", st, m)
+	}
+	if st, _ := anon.do("POST", "/v1/accounts/password-reset/request", map[string]string{"login": bobEmail}, nil); st != 200 {
+		t.Fatalf("reset request customActions=true: %d", st)
+	}
+	if st, _ := anon.do("POST", "/v1/accounts/email/status", map[string]string{"ticket": start4.Ticket}, nil); st != 200 {
+		t.Fatalf("email link unexpectedly consumed when customActions=true: %d", st)
 	}
 }

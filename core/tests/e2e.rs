@@ -104,6 +104,14 @@ fn uname(prefix: &str) -> String {
     format!("{prefix}_{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
 }
 
+fn assert_clean_jpeg(path: &str) {
+    let bytes = std::fs::read(path).unwrap();
+    assert!(!bytes.is_empty());
+    assert!(bytes.starts_with(&[0xFF, 0xD8]));
+    assert!(bytes.ends_with(&[0xFF, 0xD9]));
+    assert!(!bytes.windows(2).any(|w| w == [0xFF, 0xE1]));
+}
+
 fn uid(c: &Client) -> String {
     c.call("status", json!({}))["user_id"].as_str().unwrap().to_string()
 }
@@ -150,7 +158,7 @@ fn profiles_mentions_and_username_067() {
     let photos=alice.call("profile_photos",json!({}));
     assert_eq!(photos.as_array().unwrap().len(),2);
     let photo=alice.call("profile_photo",json!({"user_id":uid(&alice),"photo_id":photos[0]["id"]}));
-    assert_eq!(std::fs::read(photo["path"].as_str().unwrap()).unwrap(),include_bytes!("fixtures/avatar.jpg"));
+    assert_clean_jpeg(photo["path"].as_str().unwrap());
     alice.call("delete_profile_photo",json!({"photo_id":photos[0]["id"]}));
     assert_eq!(alice.call("profile_photos",json!({})).as_array().unwrap().len(),1);
 }
@@ -1167,7 +1175,7 @@ fn reactions_bio_presence_typing_qr_archive_pins_lock() {
     bob.call("set_profile", json!({"bio": "Люблю чай"}));
     bob.call("set_avatar", json!({"path": avatar}));
     let photo = bob.call("status", json!({}))["avatar_path"].as_str().unwrap().to_string();
-    assert_eq!(std::fs::read(photo).unwrap(), include_bytes!("fixtures/avatar.jpg"));
+    assert_clean_jpeg(&photo);
     assert!(bob.try_call("set_profile", json!({"bio": "я".repeat(101)})).is_err());
     let cid = alice.call("open_direct", json!({"user_id": b["user_id"]}))["id"].as_str().unwrap().to_string();
     alice.call("send_text", json!({"conversation_id": cid, "text": "👍"}));
@@ -1188,7 +1196,7 @@ fn reactions_bio_presence_typing_qr_archive_pins_lock() {
     alice.sync();
     let info = alice.call("contact_info", json!({"user_id": b["user_id"]}));
     assert_eq!(info["bio"], "Люблю чай");
-    assert_eq!(std::fs::read(info["avatar_path"].as_str().unwrap()).unwrap(), include_bytes!("fixtures/avatar.jpg"));
+    assert_clean_jpeg(info["avatar_path"].as_str().unwrap());
     assert_eq!(alice.call("get_conversation", json!({"conversation_id": cid}))["avatar_path"], info["avatar_path"]);
     bob.call("set_avatar", json!({"path": ""}));
     alice.sync();
@@ -1541,7 +1549,7 @@ fn own_devices_share_contacts_pins_settings_and_avatar() {
     alice.call("set_avatar", json!({"path": avatar}));
     alice2.sync();
     let photo = alice2.call("status", json!({}))["avatar_path"].as_str().unwrap().to_string();
-    assert_eq!(std::fs::read(photo).unwrap(), include_bytes!("fixtures/avatar.jpg"));
+    assert_clean_jpeg(&photo);
 
     // Release notes: skipped on a fresh sign-in, shown once after an update.
     let notes = |c: &Client| c.call("whats_new", json!({"version": "0.6.3", "platform": "ios"}));

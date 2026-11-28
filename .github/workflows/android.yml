@@ -1,24 +1,18 @@
-name: Android APK
+name: Android CI
 
 on:
   push:
-    tags: ["v*"]
     branches: ["main"]
-    # Documentation, CI and publishing tooling cannot change a build; a push that only touches
-    # them must not rebuild and re-upload the artifacts already published under this version.
-    paths-ignore: [".github/**", "docs/**", "infra/**", "scripts/**", "*.md"]
+    paths: ["core/**", "apps/android/**", "assets/**", ".github/workflows/android.yml", "!core/tests/**"]
+  pull_request:
+    paths: ["core/**", "apps/android/**", "assets/**", ".github/workflows/android.yml", "!core/tests/**"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Existing GitHub release tag to upload to"
-        required: true
-        default: "v0.6.8"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: android-apk-${{ github.event.inputs.tag || github.ref }}
+  group: android-ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,27 +23,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Release tag
-        id: rel
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_TAG: ${{ github.event.inputs.tag }}
-        run: |
-          set -euo pipefail
-          if [ -n "${INPUT_TAG:-}" ]; then TAG="$INPUT_TAG"
-          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then TAG="${GITHUB_REF_NAME}"
-          else
-            VER=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' apps/android/app/build.gradle.kts | head -n1)
-            TAG="v${VER}"
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "uploading to $TAG"
-          gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || \
-            gh release create "$TAG" --title "NeoChat ${TAG#v}" --notes "NeoChat ${TAG#v}" --target "$GITHUB_SHA" --latest --repo "${GITHUB_REPOSITORY}"
-
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "17"
@@ -63,7 +39,7 @@ jobs:
           yes | "$SM" --licenses >/dev/null || true
           "$SM" "platforms;android-35" "build-tools;35.0.0"
 
-      - uses: nttld/setup-ndk@v1
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         id: ndk
         with:
           ndk-version: r26d
@@ -75,10 +51,10 @@ jobs:
       - name: Rust
         run: |
           rustup toolchain install stable --profile minimal
-          rustup target add aarch64-linux-android x86_64-linux-android
-          cargo install cargo-ndk --locked
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -92,56 +68,16 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
           OPENSSL_NO_ASM: "1"
-        # x86_64 NDK r26 cannot assemble OpenSSL SM3; phones need arm64.
+        # x86_64 NDK r26 cannot assemble OpenSSL SM3; debug verification uses arm64.
         run: cargo ndk -t arm64-v8a --platform 26 -o ../apps/android/app/src/main/jniLibs build --release --lib
 
       # sherpa-onnx (Apache-2.0) recognizes speech of voice messages on the phone; pinned by hash.
       - name: Speech recognition libraries
         run: bash scripts/fetch-sherpa.sh android
 
-      - name: Firebase configuration
-        env:
-          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
-        run: |
-          test -n "$GOOGLE_SERVICES_JSON"
-          printf '%s' "$GOOGLE_SERVICES_JSON" > apps/android/app/google-services.json
-
-      # Without a key the release APK would ship unsigned, so a missing secret stops the job
-      # instead of quietly falling back to a keystore that is public in the repository.
-      - name: Release signing
-        env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_RELEASE_KEYSTORE }}
-          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          KEY_ALIAS: ${{ vars.ANDROID_KEY_ALIAS }}
-        run: |
-          set -euo pipefail
-          test -n "$KEYSTORE_B64" || { echo "Set secrets.ANDROID_RELEASE_KEYSTORE (base64 of the release .jks) before publishing an APK." >&2; exit 1; }
-          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/neochat-release.jks"
-          {
-            echo "storeFile=$RUNNER_TEMP/neochat-release.jks"
-            echo "storePassword=$STORE_PASSWORD"
-            echo "keyAlias=${KEY_ALIAS:-neochat}"
-            echo "keyPassword=$KEY_PASSWORD"
-          } > "$RUNNER_TEMP/neochat-signing.properties"
-          echo "NEOCHAT_SIGNING=$RUNNER_TEMP/neochat-signing.properties" >> "$GITHUB_ENV"
-
-      - name: APK
+      - name: Debug APK, lint, and unit checks
         working-directory: apps/android
-        run: chmod +x ./gradlew && ./gradlew assembleRelease --no-daemon
-
-      - name: Upload APK to release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.rel.outputs.tag }}
         run: |
           set -euo pipefail
-          APK="Neochat-${TAG}.apk"
-          cp apps/android/app/build/outputs/apk/release/app-release.apk "$APK"
-          ls -la "$APK"
-          ok=0
-          for i in 1 2 3 4 5 6; do
-            if gh release upload "$TAG" "$APK" --clobber --repo "${{ github.repository }}"; then ok=1; break; fi
-            sleep $((i * 5))
-          done
-          test "$ok" -eq 1
+          chmod +x ./gradlew
+          ./gradlew assembleDebug assembleDebugAndroidTest testDebugUnitTest lintDebug --no-daemon

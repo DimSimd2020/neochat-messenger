@@ -250,12 +250,12 @@ final class StoryComposeViewController: SheetViewController, PHPickerViewControl
                 try? bytes.write(to: dest)
             }
             guard FileManager.default.fileExists(atPath: dest.path) else { return }
+            let previewImage = video ? UIImage(systemName: "play.rectangle.fill") : Photos.decode(dest, maxSide: 960)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { try? FileManager.default.removeItem(at: dest); return }
                 if let old = self.file { try? FileManager.default.removeItem(at: old.url) }
                 self.file = OutgoingFile(url: dest, name: dest.lastPathComponent, mime: video ? "video/quicktime" : "image/jpeg")
-                if video { self.preview.image = UIImage(systemName: "play.rectangle.fill") }
-                else { self.preview.image = Photos.decode(dest, maxSide: 960) }
+                self.preview.image = previewImage
             }
         }
     }
@@ -326,17 +326,30 @@ final class StoryViewerViewController: UIViewController {
     private var elapsed: TimeInterval = 0
     private var duration: TimeInterval = 6
     private var paused = false
+    private var pausedByCapture = false
+    private var captureInactive = false
+    private var screenshotsBlocked = false
     private var loadID = ""
+    private let captureCover = label("История скрыта во время захвата экрана", 16, .medium, color: .white)
 
     init(stories: [JSON]) {
         self.stories = stories
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { fatalError() }
+    deinit { NotificationCenter.default.removeObserver(self) }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        captureCover.textAlignment = .center
+        captureCover.backgroundColor = .black
+        captureCover.isUserInteractionEnabled = true
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(captureChanged(_:)), name: UIScreen.capturedDidChangeNotification, object: nil)
+        center.addObserver(self, selector: #selector(captureChanged(_:)), name: UIApplication.willResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(captureChanged(_:)), name: UIApplication.didBecomeActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(captureChanged(_:)), name: UIApplication.userDidTakeScreenshotNotification, object: nil)
         photo.contentMode = .scaleAspectFit
         photo.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(photo)
@@ -396,7 +409,14 @@ final class StoryViewerViewController: UIViewController {
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(hold(_:)))
         hold.minimumPressDuration = 0.25
         view.addGestureRecognizer(hold)
+        captureCover.isHidden = true
+        view.addSubview(captureCover)
         show()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        updateCaptureProtection()
     }
 
     private func show() {
@@ -404,9 +424,11 @@ final class StoryViewerViewController: UIViewController {
         player?.pause(); player = nil
         layer?.removeFromSuperlayer(); layer = nil
         photo.image = nil
-        elapsed = 0; progress.progress = 0; paused = false
+        elapsed = 0; progress.progress = 0; paused = false; pausedByCapture = false
         guard stories.indices.contains(index) else { dismiss(animated: !Theme.reducedMotion); return }
         let item = stories[index]
+        screenshotsBlocked = item.obj("options")?.bool("screenshots") == false
+        updateCaptureProtection()
         let id = item.str("id")
         loadID = id
         let end = item.int64("display_until")
@@ -453,6 +475,36 @@ final class StoryViewerViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         layer?.frame = view.bounds
+        captureCover.frame = view.bounds
+        updateCaptureProtection()
+    }
+
+    @objc private func captureChanged(_ note: Notification) {
+        switch note.name {
+        case UIApplication.willResignActiveNotification: captureInactive = true
+        case UIApplication.didBecomeActiveNotification: captureInactive = false
+        case UIApplication.userDidTakeScreenshotNotification:
+            if screenshotsBlocked { toast("Сделан снимок защищённой истории") }
+            return
+        default: break
+        }
+        updateCaptureProtection()
+    }
+
+    private func updateCaptureProtection() {
+        let hide = screenshotsBlocked && (captureInactive || view.window?.screen.isCaptured == true)
+        captureCover.frame = view.bounds
+        captureCover.isHidden = !hide
+        if hide {
+            view.bringSubviewToFront(captureCover)
+            if !paused {
+                pausedByCapture = true
+                setPaused(true)
+            }
+        } else if pausedByCapture {
+            pausedByCapture = false
+            setPaused(false)
+        }
     }
 
     private func tick() {

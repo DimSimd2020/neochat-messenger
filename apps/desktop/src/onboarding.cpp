@@ -9,14 +9,24 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QHBoxLayout>
+#include <QHideEvent>
 #include <QJsonArray>
 #include <QKeyEvent>
+#include <QMimeData>
 #include <QPainter>
 #include <QRegularExpression>
+#include <QShowEvent>
 #include <QStackedWidget>
 #include <QSysInfo>
 #include <QTimer>
 #include <QVBoxLayout>
+
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x11
+#endif
+#endif
 
 namespace {
 
@@ -113,6 +123,7 @@ Onboarding::Onboarding(QWidget *parent) : QWidget(parent)
         for (int i = 0; i < m_pages->count(); ++i)
             m_pages->widget(i)->setSizePolicy(QSizePolicy::Preferred, i == index ? QSizePolicy::Preferred : QSizePolicy::Ignored);
         m_pages->adjustSize();
+        updateCaptureProtection();
     });
 
     // ---- form page ----
@@ -127,8 +138,8 @@ Onboarding::Onboarding(QWidget *parent) : QWidget(parent)
     m_hint->setAlignment(Qt::AlignHCenter);
     fl->addWidget(m_heading);
     fl->addWidget(m_hint);
-    // The core has the server built in; NEOCHAT_SERVER points it at a test server.
-    m_serverUrl = qEnvironmentVariable("NEOCHAT_SERVER");
+    // The core has the server built in; NEOCHAT_SERVER points it at a test server when explicitly enabled.
+    m_serverUrl = Core::allowTestServer() ? qEnvironmentVariable("NEOCHAT_SERVER") : QString();
     m_name = new ui::TextField(QStringLiteral("Имя"));
     fl->addWidget(m_name);
     connect(m_name->edit(), &QLineEdit::returnPressed, this, &Onboarding::submit);
@@ -199,7 +210,12 @@ Onboarding::Onboarding(QWidget *parent) : QWidget(parent)
     rl->addWidget(m_recoveryCode);
     auto *copy = new ui::Button(QStringLiteral("Скопировать код"), ui::Button::Secondary);
     connect(copy, &QAbstractButton::clicked, this, [this] {
-        QApplication::clipboard()->setText(m_recoveryCode->text().remove('\n'));
+        auto *mime = new QMimeData;
+        mime->setText(m_recoveryCode->text().remove('\n'));
+        const QByteArray zero4(4, '\0');
+        mime->setData(QStringLiteral("application/x-qt-windows-mime;value=\"ExcludeClipboardContentFromMonitorProcessing\""), zero4);
+        mime->setData(QStringLiteral("application/x-qt-windows-mime;value=\"CanIncludeInClipboardHistory\""), zero4);
+        QApplication::clipboard()->setMimeData(mime);
     });
     rl->addWidget(copy);
     m_saved = new ui::Toggle(QStringLiteral("Я сохранил код в надёжном месте"));
@@ -212,6 +228,8 @@ Onboarding::Onboarding(QWidget *parent) : QWidget(parent)
             if (!e.ok())
                 return showError(e.message);
             m_recoveryCode->clear();
+            m_pages->setCurrentIndex(0);
+            updateCaptureProtection();
             emit finished();
         });
     });
@@ -230,6 +248,39 @@ void Onboarding::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
     Theme::paintBackdrop(p, this);
+}
+
+void Onboarding::showEvent(QShowEvent *e)
+{
+    QWidget::showEvent(e);
+    updateCaptureProtection();
+}
+
+void Onboarding::hideEvent(QHideEvent *e)
+{
+    QWidget::hideEvent(e);
+    updateCaptureProtection();
+}
+
+void Onboarding::updateCaptureProtection()
+{
+#ifdef Q_OS_WIN
+    const bool protect = isVisible() && m_pages && m_pages->currentIndex() == 1;
+    if (protect == m_captureProtected)
+        return;
+    QWidget *top = window();
+    if (!top)
+        return;
+    const auto hwnd = reinterpret_cast<HWND>(top->winId());
+    if (protect) {
+        if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
+            SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
+        m_captureProtected = true;
+    } else {
+        SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        m_captureProtected = false;
+    }
+#endif
 }
 
 void Onboarding::start(const QJsonObject &status)

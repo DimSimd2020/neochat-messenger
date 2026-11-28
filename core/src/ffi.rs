@@ -46,8 +46,10 @@ pub unsafe extern "C" fn nc_open(config_json: *const c_char, cb: EventFn, ctx: *
         Core::open(
             &cfg,
             Box::new(move |s: &str| {
-                let c = CString::new(s.replace('\0', "")).unwrap_or_default();
-                cb(ctx.ptr(), c.as_ptr());
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let c = CString::new(s.replace('\0', "")).unwrap_or_default();
+                    cb(ctx.ptr(), c.as_ptr());
+                }));
             }),
         )
     }));
@@ -59,7 +61,12 @@ pub unsafe extern "C" fn nc_open(config_json: *const c_char, cb: EventFn, ctx: *
             }
             std::ptr::null_mut()
         }
-        Err(_) => std::ptr::null_mut(),
+        Err(_) => {
+            if !error_out.is_null() {
+                unsafe { *error_out = to_c(json!({"error": {"code": "internal", "message": "Внутренняя ошибка"}}).to_string()) };
+            }
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -73,8 +80,12 @@ pub unsafe extern "C" fn nc_call(core: *mut c_void, method: *const c_char, param
     let method = unsafe { from_c(method) }.to_string();
     let params = unsafe { from_c(params_json) }.to_string();
     let out = catch_unwind(AssertUnwindSafe(|| {
-        let p: Value = if params.is_empty() { Value::Null } else { serde_json::from_str(&params).unwrap_or(Value::Null) };
-        wrap(core.call(&method, &p))
+        let p: crate::Result<Value> = if params.is_empty() {
+            Ok(Value::Null)
+        } else {
+            serde_json::from_str(&params).map_err(|_| crate::Error::Invalid("Некорректные параметры запроса".into()))
+        };
+        wrap(p.and_then(|p| core.call(&method, &p)))
     }))
     .unwrap_or_else(|_| json!({"error": {"code": "internal", "message": "Внутренняя ошибка"}}).to_string());
     to_c(out)
@@ -91,6 +102,8 @@ pub unsafe extern "C" fn nc_free(s: *mut c_char) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nc_close(core: *mut c_void) {
     if !core.is_null() {
-        drop(unsafe { Box::from_raw(core as *mut Core) });
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(core as *mut Core) });
+        }));
     }
 }

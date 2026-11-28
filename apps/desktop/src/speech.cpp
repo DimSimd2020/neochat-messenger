@@ -113,8 +113,19 @@ Result transcribe(const QString &mediaPath, const QString &modelDir)
     mf::Pcm pcm;
     if (!mf::decodeAudio(mediaPath, &pcm))
         return {false, {}, QStringLiteral("Не удалось прочитать звук сообщения")};
-    const std::vector<float> samples = mf::toMonoFloat(pcm, kRate);
+    constexpr size_t kMaxSamples = size_t(kRate) * 60 * 30;
+    if (pcm.rate > 0 && pcm.channels > 0) {
+        const qint64 maxBytes = qint64(pcm.rate) * pcm.channels * 2 * 60 * 30;
+        if (pcm.data.size() > maxBytes)
+            pcm.data.truncate(qsizetype(maxBytes));
+    }
+    std::vector<float> samples = mf::toMonoFloat(pcm, kRate);
     pcm = {};
+    if (samples.size() > kMaxSamples)
+        samples.resize(kMaxSamples);
+    struct Releaser {
+        ~Releaser() { release(); }
+    } releaser;
     std::lock_guard<std::mutex> lock(g_lock);
     const SherpaOnnxOfflineRecognizer *rec = recognizer(modelDir);
     if (!rec)

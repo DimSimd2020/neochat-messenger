@@ -114,6 +114,7 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request, a *authCtx) 
 
 	var ack sendAck
 	var notify []string
+	rateChecked := false
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
 		notify = nil
 		var cur int64
@@ -121,8 +122,16 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request, a *authCtx) 
 		var kind, role string
 		var rawSettings []byte
 		var muted bool
-		err := tx.QueryRow(r.Context(), `SELECT c.revision, c.archived, c.kind, c.settings, m.role, COALESCE(m.muted_until > now(), false) FROM conversations c
-			JOIN memberships m ON m.conversation_id=c.id AND m.user_id=$2 WHERE c.id=$1 FOR UPDATE OF c`, nullUUID(convID), a.UserID).Scan(&cur, &archived, &kind, &rawSettings, &role, &muted)
+		err := tx.QueryRow(r.Context(), `SELECT revision, archived, kind, settings FROM conversations WHERE id=$1 FOR UPDATE`, nullUUID(convID)).
+			Scan(&cur, &archived, &kind, &rawSettings)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errNotFound
+		}
+		if err != nil {
+			return err
+		}
+		err = tx.QueryRow(r.Context(), `SELECT role, COALESCE(muted_until > now(), false) FROM memberships WHERE conversation_id=$1 AND user_id=$2`, convID, a.UserID).
+			Scan(&role, &muted)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errNotFound
 		}
@@ -140,6 +149,21 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request, a *authCtx) 
 			}
 			if st.MembersCanSend != nil && !*st.MembersCanSend {
 				return errf(403, "post_forbidden", "Писать в группу могут только админы")
+			}
+		}
+		restricted := req.Control && (muted || (kind == "channel" && role == "member"))
+		if restricted {
+			if len(req.AttachmentIDs) > 0 {
+				if muted {
+					return errf(403, "muted", "Вам запрещено отправлять вложения в этой группе")
+				}
+				return errf(403, "post_forbidden", "Публикуют вложения в канале только владелец и админы")
+			}
+			if !rateChecked {
+				rateChecked = true
+				if !s.limits.allow("ctrl:"+a.UserID+":"+convID, 20, time.Minute) {
+					return errRateLimited(time.Minute)
+				}
 			}
 		}
 		// Idempotency is checked first: a retry after a membership change still gets its ACK.
@@ -212,7 +236,7 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request, a *authCtx) 
 			if _, err := tx.Exec(r.Context(), `INSERT INTO envelopes(message_id, device_id, ciphertext) VALUES ($1,$2,$3)`, ack.MessageID, d, cts[d]); err != nil {
 				return err
 			}
-			ok, err := appendEvent(r.Context(), tx, d, "message", &ack.MessageID, nil)
+			ok, err := appendEventWithPush(r.Context(), tx, d, "message", &ack.MessageID, nil, !restricted)
 			if err != nil {
 				return err
 			}

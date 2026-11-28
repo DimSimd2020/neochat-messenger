@@ -324,6 +324,14 @@ impl Inner {
             return Ok(());
         }
         let decrypted: Result<Vec<u8>> = (|| {
+            let sender_known: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM known_devices WHERE user_id=?1 AND device_id=?2)",
+                [&sender, &sdev],
+                |r| r.get(0),
+            )?;
+            if !sender_known {
+                return Err(Error::Crypto("Неизвестное устройство отправителя".into()));
+            }
             let (ty, body) = wire.split_first().ok_or_else(|| Error::Crypto("Пустое зашифрованное сообщение".into()))?;
             let msg = match *ty {
                 t if t == CiphertextMessageType::PreKey as u8 => CiphertextMessage::PreKeySignalMessage(PreKeySignalMessage::try_from(body)?),
@@ -331,7 +339,7 @@ impl Inner {
                 _ => return Err(Error::Crypto("Неизвестный тип зашифрованного сообщения".into())),
             };
             let mut sessions = SignalStore::new(&tx)?;
-            let mut ids = SignalStore::new(&tx)?;
+            let mut ids = SignalStore::for_user(&tx, &sender)?;
             let mut pre = SignalStore::new(&tx)?;
             let signed = SignalStore::new(&tx)?;
             let mut kyber = SignalStore::new(&tx)?;
@@ -408,6 +416,16 @@ impl Inner {
                         let name = f["name"].as_str().unwrap_or("").chars().take(100).collect::<String>();
                         (!name.is_empty()).then(|| json!({"name": name, "ts": f["ts"].as_i64().unwrap_or(0)}).to_string())
                     });
+                    // Channels have no receipts: they would go to every subscriber.
+                    let channel: bool = tx.query_row("SELECT kind='channel' FROM conversations WHERE id=?1", [&conv], |r| r.get(0)).unwrap_or(false);
+                    let clean_file = p.file.as_ref().map(|f| {
+                        let mut f = f.sanitized();
+                        if channel {
+                            f.once = None;
+                            f.ttl_ms = None;
+                        }
+                        f
+                    });
                     let inserted = tx.execute(
                         "INSERT OR IGNORE INTO messages(id, conversation_id, sender_user_id, sender_device_id, outgoing, kind, body, reply_to, file, status, server_id, sent_at, poll, fwd, mentioned)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
@@ -420,7 +438,7 @@ impl Inner {
                             p.kind,
                             p.text.clone().unwrap_or_default().chars().take(4096).collect::<String>(),
                             p.reply_to,
-                            p.file.as_ref().map(|f| serde_json::to_string(&f.sanitized())).transpose()?,
+                            clean_file.as_ref().map(serde_json::to_string).transpose()?,
                             if outgoing { "sent" } else { "received" },
                             s(ev, "message_id")?,
                             p.ts.min(now + 300_000),
@@ -430,7 +448,7 @@ impl Inner {
                         ],
                     )?;
                     if inserted > 0 {
-                        let pv = match &p.file {
+                        let pv = match &clean_file {
                             Some(f) => f.preview(),
                             None if p.kind == "poll" => format!("📊 {}", p.text.as_deref().unwrap_or("")),
                             None => preview(p.text.as_deref().unwrap_or("")),
@@ -441,8 +459,6 @@ impl Inner {
                         )?;
                         if !outgoing {
                             stats.new_messages += 1;
-                            // Channels have no receipts: they would go to every subscriber.
-                            let channel: bool = tx.query_row("SELECT kind='channel' FROM conversations WHERE id=?1", [&conv], |r| r.get(0)).unwrap_or(false);
                             if !channel {
                                 stats.receipts.entry(conv.clone()).or_default().push(p.mid.clone());
                             } else {
@@ -567,7 +583,7 @@ impl Inner {
 
     /// Tries messages again that could not be decrypted: the due ones, or all of them with `force`.
     /// Oldest first, because a later message may rely on the session an earlier one creates.
-    fn retry_undecrypted(self: &Arc<Self>, force: bool) -> Result<()> {
+    pub(crate) fn retry_undecrypted(self: &Arc<Self>, force: bool) -> Result<()> {
         let now = now_ms();
         let queued: Vec<(String, String)> = {
             let db = self.db();

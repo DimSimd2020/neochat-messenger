@@ -655,7 +655,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         Playback.shared.stop()
         Core.shared.call("set_draft", ["_account_id": accountId, "conversation_id": conversationId, "text": editTarget != nil ? savedDraft : (input.text ?? "")])
         // Leaving the chat is the last chance: whatever of a view-once file is still here goes now.
-        Core.shared.call("burn_viewed", ["conversation_id": conversationId]) { _ in }
+        Core.shared.call("burn_viewed", ["_account_id": accountId, "conversation_id": conversationId]) { _ in }
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -1811,7 +1811,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             })
         }
         for l in links(m).prefix(3) {
-            if let u = URL(string: l) { acts.append(MenuAction(title: "Открыть ссылку: " + (u.host ?? l), icon: "safari") { UIApplication.shared.open(u) }) }
+            if let u = URL(string: l), ["http", "https"].contains(u.scheme?.lowercased() ?? "") {
+                acts.append(MenuAction(title: "Открыть ссылку: " + (u.host ?? l), icon: "safari") { UIApplication.shared.open(u) })
+            }
         }
         if isImage(m) { acts.append(MenuAction(title: "Открыть фото", icon: "photo") { [weak self] in self?.openMedia(m) }) }
         if isVideo(m) { acts.append(MenuAction(title: "Открыть видео", icon: "play.rectangle") { [weak self] in self?.openMedia(m) }) }
@@ -1924,8 +1926,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     /// Opens the photo among all pictures of the chat; swiping left and right moves between them.
     private func openPhoto(_ m: JSON) {
         if isViewed(m) { return toast("Просмотрено") }
-        // A view-once file never joins the album: it is shown alone and destroyed after that.
-        let photos = messages.filter { isImage($0) && !isOnce($0) && !isTimed($0) }
+        // A view-once file never joins the album, and neither does an unrevealed spoiler photo.
+        let photos = messages.filter { isImage($0) && !isOnce($0) && !isTimed($0) && !isSpoiler($0) }
         let at = photos.firstIndex { $0.str("id") == m.str("id") }
         present(PhotoGalleryController(photos: at == nil ? [m] : photos, start: at ?? 0), animated: !Theme.reducedMotion) { [weak self] in
             self?.updateCaptureProtection()

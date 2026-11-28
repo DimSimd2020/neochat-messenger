@@ -3,6 +3,7 @@
 #include "spoiler.h"
 
 #include <QAbstractListModel>
+#include <QCache>
 #include <QDate>
 #include <QElapsedTimer>
 #include <QHash>
@@ -35,6 +36,13 @@ QString messageQuote(const QJsonObject &m);
 
 // Protected top-level photo window; closing it marks the message viewed in the core.
 QWidget *showViewOncePhoto(QWidget *host, const QImage &image, const QString &messageId, class MessageView *report = nullptr);
+
+// Marks a downloaded attachment with Mark-of-the-Web on Windows.
+void markAttachmentFromInternet(const QString &path);
+// Marks MOTW and opens a downloaded attachment safely, blocking 1-click execution of executables/scripts.
+void openDownloadedAttachment(const QString &path, const std::function<void(const QString &)> &toast);
+// Closes any open PhotoViewer / VideoViewer child overlays on `window`.
+void closeMediaViewers(QWidget *window);
 
 struct MessageItem {
     bool isDate = false;
@@ -106,8 +114,9 @@ signals:
     void changed();
 
 private:
-    using QObject::QObject;
-    QHash<QString, QPixmap> m_thumbs, m_full, m_blur;
+    explicit ImageCache(QObject *parent = nullptr);
+    static int pixmapCost(const QPixmap &px);
+    QCache<QString, QPixmap> m_thumbs, m_full, m_blur;
     QHash<QString, qint64> m_pending; // id -> request time (ms since epoch)
 };
 

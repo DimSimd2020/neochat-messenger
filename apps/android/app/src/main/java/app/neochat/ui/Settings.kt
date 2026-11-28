@@ -178,6 +178,7 @@ class SettingsPage(private val act: MainActivity, private val settingsOnly: Bool
                 }
             })
             addView(nav(R.drawable.ic_download, "Проверить обновления") { act.checkUpdate(manual = true) })
+            addView(nav(R.drawable.ic_info, "Лицензии") { showLicenses() })
         }
 
         val logout = PillButton(ctx, "Выйти из аккаунта", primary = false)
@@ -210,10 +211,9 @@ class SettingsPage(private val act: MainActivity, private val settingsOnly: Bool
             t.setPadding(dp(14), 0, dp(14), 0)
             t.setChecked(prefs.getBoolean(key, false), false)
             t.onToggle = { on ->
-                if (!on) prefs.edit().putBoolean(key, false).apply()
-                else AppLock.confirm(act, "Подтвердите, что это вы") { ok ->
-                    prefs.edit().putBoolean(key, ok).apply()
-                    if (!ok) t.setChecked(false, true)
+                AppLock.confirm(act, "Подтвердите, что это вы") { ok ->
+                    if (ok) prefs.edit().putBoolean(key, on).apply()
+                    else t.setChecked(!on, true)
                 }
             }
             return t
@@ -303,6 +303,39 @@ class SettingsPage(private val act: MainActivity, private val settingsOnly: Bool
             else Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, act.packageName)
             runCatching { act.startActivity(intent) }
         }
+    }
+
+    private fun showLicenses() {
+        val s = Sheet(act, "Лицензии")
+        val noticesBtn = PillButton(s.ctx, "Уведомления", primary = false)
+        val licenseBtn = PillButton(s.ctx, "AGPL-3.0", primary = false)
+        val row = LinearLayout(s.ctx).apply {
+            addView(noticesBtn, lp(0, WRAP, 1f))
+            addView(licenseBtn, lp(0, WRAP, 1f).apply { marginStart = dp(8) })
+        }
+        val bodyText = s.ctx.label("Загрузка…", 12.5f, 400).apply {
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        var closed = false
+        s.onDismiss = { closed = true }
+        fun loadAsset(assetPath: String) {
+            bodyText.text = "Загрузка…"
+            Thread {
+                val content = runCatching {
+                    ctx.assets.open(assetPath).bufferedReader().use { it.readText() }
+                }.getOrElse { "Не удалось загрузить текст лицензии." }
+                act.runOnUiThread {
+                    if (!closed) bodyText.text = content
+                }
+            }.start()
+        }
+        noticesBtn.setOnClickListener { loadAsset("licenses/THIRD_PARTY_NOTICES.txt") }
+        licenseBtn.setOnClickListener { loadAsset("licenses/LICENSE") }
+        s.add(row, 4)
+        s.add(bodyText, 12)
+        loadAsset("licenses/THIRD_PARTY_NOTICES.txt")
+        s.show()
     }
 
     private fun chooseLastSeen() {

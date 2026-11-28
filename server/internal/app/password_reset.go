@@ -93,9 +93,18 @@ func (s *Server) handlePasswordResetRequest(w http.ResponseWriter, r *http.Reque
 	}
 	id, link := newUUID(), randomToken()
 	expires := time.Now().Add(passwordResetTTL)
+	fallbackToVerification := false
+	if cm, ok := s.cfg.Email.(interface{ hasCustomActions() bool }); ok {
+		fallbackToVerification = !cm.hasCustomActions()
+	}
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
 		if _, err := tx.Exec(r.Context(), `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "reset:"+email); err != nil {
 			return err
+		}
+		if fallbackToVerification {
+			if _, err := tx.Exec(r.Context(), `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "email:"+email); err != nil {
+				return err
+			}
 		}
 		var recent int
 		var cooling bool
@@ -107,6 +116,11 @@ func (s *Server) handlePasswordResetRequest(w http.ResponseWriter, r *http.Reque
 		}
 		if _, err := tx.Exec(r.Context(), `UPDATE password_resets SET consumed_at=now() WHERE user_id=$1 AND consumed_at IS NULL`, userID); err != nil {
 			return err
+		}
+		if fallbackToVerification {
+			if _, err := tx.Exec(r.Context(), `UPDATE email_links SET consumed_at=now() WHERE email=$1 AND consumed_at IS NULL`, email); err != nil {
+				return err
+			}
 		}
 		_, err := tx.Exec(r.Context(), `INSERT INTO password_resets(id,user_id,email,link_hash,expires_at) VALUES($1,$2,$3,$4,$5)`,
 			id, userID, email, emailHash(link), expires)
@@ -217,14 +231,29 @@ func (s *Server) handlePasswordResetComplete(w http.ResponseWriter, r *http.Requ
 		s.fail(w, r, err)
 		return
 	}
+	var preAttempts int
+	err := s.db.QueryRow(r.Context(), `SELECT attempts FROM password_resets
+		WHERE link_hash=$1 AND sent_at IS NOT NULL AND consumed_at IS NULL AND expires_at>now()`,
+		emailHash(token)).Scan(&preAttempts)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && preAttempts >= 8) {
+		s.fail(w, r, errf(401, "invalid_token", "Неверный или устаревший код"))
+		return
+	}
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	pwHash, err := s.hashPassword(r.Context(), req.NewPassword)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
+	var userID string
 	var notify []string
 	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
-		var id, userID string
+		notify = nil
+		userID = ""
+		var id string
 		var attempts int
 		err := tx.QueryRow(r.Context(), `SELECT id, user_id, attempts FROM password_resets
 			WHERE link_hash=$1 AND sent_at IS NOT NULL AND consumed_at IS NULL AND expires_at>now() FOR UPDATE`,
@@ -258,6 +287,7 @@ func (s *Server) handlePasswordResetComplete(w http.ResponseWriter, r *http.Requ
 		s.fail(w, r, err)
 		return
 	}
+	s.hub.disconnectUser(userID)
 	s.hub.notify(notify)
 	writeJSON(w, 200, map[string]string{"status": "ok"})
 }

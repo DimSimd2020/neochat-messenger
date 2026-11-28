@@ -20,12 +20,14 @@
 #include <memory>
 #include <QDateTime>
 #include <QGuiApplication>
+#include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QImageReader>
 #include <QMimeDatabase>
 #include <QPixmap>
+#include <QPlainTextEdit>
 #include <algorithm>
-#include <QDir>
 #include <QTemporaryFile>
 #include <QThreadPool>
 #include <QLinearGradient>
@@ -36,6 +38,7 @@
 #include <QPainterPath>
 #include <QPointer>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QVBoxLayout>
 
@@ -1004,6 +1007,51 @@ void accounts(const DialogHost &h)
     sheet->open();
 }
 
+void showLicenses(const DialogHost &h)
+{
+    auto *sheet = new Sheet(h.host, QStringLiteral("Лицензии и исходный код"), 580);
+    sheet->setBack([h] { dialogs::settings(h); });
+    auto *tabs = new QHBoxLayout;
+    auto *noticesBtn = new ui::Button(QStringLiteral("Уведомления и компоненты"), ui::Button::Secondary);
+    auto *licenseBtn = new ui::Button(QStringLiteral("Лицензия AGPL-3.0"), ui::Button::Secondary);
+    noticesBtn->setCheckable(true);
+    licenseBtn->setCheckable(true);
+    tabs->addWidget(noticesBtn, 1);
+    tabs->addWidget(licenseBtn, 1);
+    sheet->body()->addLayout(tabs);
+
+    auto *view = new QPlainTextEdit;
+    view->setReadOnly(true);
+    view->setMinimumHeight(360);
+    view->setFrameShape(QFrame::NoFrame);
+    QFont mono = Theme::instance()->font(12);
+    mono.setStyleHint(QFont::Monospace);
+    view->setFont(mono);
+    const Palette &pal = Theme::p();
+    view->setStyleSheet(QStringLiteral("QPlainTextEdit { background: %1; color: %2; border: 1px solid %3; border-radius: 12px; padding: 10px; }")
+                            .arg(pal.raised.name(QColor::HexArgb), pal.text.name(QColor::HexArgb), pal.border.name(QColor::HexArgb)));
+    sheet->body()->addWidget(view, 1);
+
+    auto loadRes = [view, noticesBtn, licenseBtn](const QString &resPath, bool showNotices) {
+        noticesBtn->setChecked(showNotices);
+        licenseBtn->setChecked(!showNotices);
+        QFile f(resPath);
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text))
+            view->setPlainText(QString::fromUtf8(f.readAll()));
+        else
+            view->setPlainText(QStringLiteral("Не удалось загрузить текст лицензии."));
+        view->verticalScrollBar()->setValue(0);
+    };
+    QObject::connect(noticesBtn, &QAbstractButton::clicked, sheet, [=] {
+        loadRes(QStringLiteral(":/licenses/THIRD_PARTY_NOTICES.txt"), true);
+    });
+    QObject::connect(licenseBtn, &QAbstractButton::clicked, sheet, [=] {
+        loadRes(QStringLiteral(":/licenses/LICENSE"), false);
+    });
+    loadRes(QStringLiteral(":/licenses/THIRD_PARTY_NOTICES.txt"), true);
+    sheet->open();
+}
+
 void settings(const DialogHost &h)
 {
     auto *sheet = new Sheet(h.host, QStringLiteral("Настройки"), 480);
@@ -1101,6 +1149,12 @@ void settings(const DialogHost &h)
             h.checkUpdate();
     });
     sheet->body()->addWidget(update);
+    auto *licenses = new ui::Button(QStringLiteral("Лицензии и исходный код"), ui::Button::Secondary);
+    QObject::connect(licenses, &QAbstractButton::clicked, sheet, [=] {
+        sheet->close();
+        showLicenses(h);
+    });
+    sheet->body()->addWidget(licenses);
     sheet->body()->addSpacing(6);
     auto *logout = new ui::Button(QStringLiteral("Выйти из аккаунта"), ui::Button::Danger);
     QObject::connect(logout, &QAbstractButton::clicked, sheet, [=] {

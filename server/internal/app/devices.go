@@ -81,6 +81,9 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request, a *a
 		if _, err := tx.Exec(r.Context(), `DELETE FROM push_tokens WHERE device_id=$1`, target); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(r.Context(), `DELETE FROM device_links WHERE user_id=$1 AND (device->>'device_id'=$2 OR device->>'replace_device_id'=$2)`, a.UserID, target); err != nil {
+			return err
+		}
 		notify, err = s.emitToRelated(r.Context(), tx, a.UserID, "roster", map[string]string{"user_id": a.UserID})
 		return err
 	})
@@ -250,7 +253,11 @@ func (s *Server) related(r *http.Request, viewer, target string) (bool, error) {
 
 func (s *Server) handleClaimBundles(w http.ResponseWriter, r *http.Request, a *authCtx) {
 	target := r.PathValue("id")
-	if !s.limits.allow("claim:"+a.DeviceID, 300, time.Hour) {
+	if !isUUID(target) {
+		s.fail(w, r, errNotFound)
+		return
+	}
+	if !s.limits.allow("claim:"+a.DeviceID, 300, time.Hour) || !s.limits.allow("claim-pair:"+a.UserID+":"+target, 30, time.Hour) {
 		s.fail(w, r, errRateLimited(time.Minute))
 		return
 	}

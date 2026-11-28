@@ -31,6 +31,8 @@ type FirebaseEmailSender struct {
 	customActions bool
 }
 
+func (f *FirebaseEmailSender) hasCustomActions() bool { return f.customActions }
+
 func NewFirebaseEmailSender(ctx context.Context, credentials, apiKey string, customActions bool) (EmailSender, error) {
 	if apiKey == "" {
 		return nil, nil

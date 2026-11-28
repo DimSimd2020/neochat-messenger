@@ -10,6 +10,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.CancellationSignal
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -375,14 +376,14 @@ object AppLock {
     }
 
     fun onBackground() {
-        if (!authenticating) backgroundAt = System.currentTimeMillis()
+        if (!authenticating) backgroundAt = SystemClock.elapsedRealtime()
     }
 
     /** On start and on return from the background after the auto-lock delay. */
     fun maybeLock(act: MainActivity) {
         if (!appLock(act) || locked || authenticating) return
-        val now = System.currentTimeMillis()
-        if (now - unlockedAt < 3000) return // returning from the system lock screen
+        val now = SystemClock.elapsedRealtime()
+        if (unlockedAt > 0L && now - unlockedAt < 3000) return // returning from the system lock screen
         val after = Prefs.of(act).getInt("lock_after", 0) * 1000L
         if (backgroundAt != 0L && now - backgroundAt < after) return
         locked = true
@@ -404,7 +405,7 @@ object AppLock {
         ) else @Suppress("DEPRECATION") b.setDeviceCredentialAllowed(true)
         fun finish(ok: Boolean) {
             authenticating = false
-            if (ok) unlockedAt = System.currentTimeMillis()
+            if (ok) unlockedAt = SystemClock.elapsedRealtime()
             done(ok)
         }
         b.build().authenticate(CancellationSignal(), exec, object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {

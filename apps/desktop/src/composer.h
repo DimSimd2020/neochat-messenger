@@ -17,7 +17,7 @@ class VoiceRecorder;
 class ComposerEdit : public QPlainTextEdit {
     Q_OBJECT
 public:
-    using QPlainTextEdit::QPlainTextEdit;
+    explicit ComposerEdit(QWidget *parent = nullptr);
     bool enterSends = true;
     bool protectSelection = false;
 

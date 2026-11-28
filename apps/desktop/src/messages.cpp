@@ -20,6 +20,8 @@
 #include <QContextMenuEvent>
 #include <QDateTime>
 #include <QDesktopServices>
+#include <QDir>
+#include <QFileInfo>
 #include <QAbstractTextDocumentLayout>
 #include <QFontDatabase>
 #include <QGraphicsOpacityEffect>
@@ -30,9 +32,11 @@
 #include <QKeyEvent>
 #include <QLocale>
 #include <QPainter>
+#include <QProcess>
 #include <QPropertyAnimation>
 #include <QScrollBar>
 #include <QScreen>
+#include <QSet>
 #include <QSettings>
 #include <QToolButton>
 #include <QWidgetAction>
@@ -41,6 +45,7 @@
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QUrl>
+#include <limits>
 
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
@@ -690,6 +695,79 @@ bool showPhotoFile(QWidget *host, const QString &path, std::function<void(PopupM
     return true;
 }
 
+void markAttachmentFromInternet(const QString &path)
+{
+    if (path.isEmpty())
+        return;
+#ifdef Q_OS_WIN
+    const std::wstring adsPath = QDir::toNativeSeparators(path).toStdWString() + L":Zone.Identifier";
+    HANDLE h = CreateFileW(adsPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        static constexpr char kZone[] = "[ZoneTransfer]\r\nZoneId=3\r\n";
+        DWORD written = 0;
+        WriteFile(h, kZone, sizeof(kZone) - 1, &written, nullptr);
+        CloseHandle(h);
+    }
+#endif
+}
+
+namespace {
+
+bool isDangerousAttachment(const QString &path)
+{
+    QString name = QFileInfo(path).fileName();
+    while (name.endsWith(QLatin1Char('.')) || name.endsWith(QLatin1Char(' ')))
+        name.chop(1);
+    const int dot = name.lastIndexOf(QLatin1Char('.'));
+    if (dot < 0)
+        return false;
+    const QString ext = name.mid(dot + 1).toLower();
+    static const QSet<QString> kDangerous{
+        QStringLiteral("exe"), QStringLiteral("msi"), QStringLiteral("msp"), QStringLiteral("bat"), QStringLiteral("cmd"),
+        QStringLiteral("com"), QStringLiteral("scr"), QStringLiteral("pif"), QStringLiteral("lnk"), QStringLiteral("vbs"),
+        QStringLiteral("vbe"), QStringLiteral("js"), QStringLiteral("jse"), QStringLiteral("wsf"), QStringLiteral("wsh"),
+        QStringLiteral("hta"), QStringLiteral("ps1"), QStringLiteral("psm1"), QStringLiteral("psd1"), QStringLiteral("reg"),
+        QStringLiteral("msc"), QStringLiteral("cpl"), QStringLiteral("jar"), QStringLiteral("dll"), QStringLiteral("url"),
+        QStringLiteral("scf"), QStringLiteral("inf"), QStringLiteral("chm"), QStringLiteral("appref-ms"), QStringLiteral("application"),
+    };
+    return kDangerous.contains(ext);
+}
+
+} // namespace
+
+void openDownloadedAttachment(const QString &path, const std::function<void(const QString &)> &toast)
+{
+    if (path.isEmpty())
+        return;
+    markAttachmentFromInternet(path);
+#ifdef Q_OS_WIN
+    if (isDangerousAttachment(path)) {
+        if (toast)
+            toast(QStringLiteral("Исполняемые и скриптовые файлы не запускаются напрямую — проверьте файл в проводнике"));
+        wchar_t winDir[MAX_PATH];
+        const UINT len = GetWindowsDirectoryW(winDir, MAX_PATH);
+        const QString explorer = (len > 0 && len < MAX_PATH)
+            ? QString::fromWCharArray(winDir, int(len)) + QStringLiteral("\\explorer.exe")
+            : QStringLiteral("explorer.exe");
+        QProcess::startDetached(explorer, {QStringLiteral("/select,") + QDir::toNativeSeparators(path)});
+        return;
+    }
+#else
+    Q_UNUSED(toast);
+#endif
+    QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+}
+
+void closeMediaViewers(QWidget *window)
+{
+    if (!window)
+        return;
+    for (auto *viewer : window->findChildren<PhotoViewer *>(QString(), Qt::FindDirectChildrenOnly))
+        viewer->close();
+    for (auto *viewer : window->findChildren<VideoViewer *>(QString(), Qt::FindDirectChildrenOnly))
+        viewer->close();
+}
+
 // ---- images ----
 
 ImageCache *ImageCache::instance()
@@ -698,15 +776,30 @@ ImageCache *ImageCache::instance()
     return c;
 }
 
+ImageCache::ImageCache(QObject *parent)
+    : QObject(parent)
+    , m_thumbs(24 << 20)
+    , m_full(64 << 20)
+    , m_blur(24 << 20)
+{
+}
+
+int ImageCache::pixmapCost(const QPixmap &px)
+{
+    if (px.isNull())
+        return 1;
+    const qint64 bytes = qint64(px.width()) * px.height() * (px.depth() > 0 ? px.depth() / 8 : 4);
+    return int(qBound<qint64>(qint64(1), bytes, qint64(std::numeric_limits<int>::max() / 4)));
+}
+
 QPixmap ImageCache::thumb(const QJsonObject &m)
 {
     const QString id = m.value("id").toString();
-    auto it = m_thumbs.find(id);
-    if (it != m_thumbs.end())
-        return *it;
+    if (const QPixmap *cached = m_thumbs.object(id))
+        return *cached;
     QPixmap px;
     px.loadFromData(QByteArray::fromBase64(m.value("file").toObject().value("thumb").toString().toLatin1()));
-    m_thumbs.insert(id, px);
+    m_thumbs.insert(id, new QPixmap(px), pixmapCost(px));
     return px;
 }
 
@@ -714,12 +807,11 @@ QPixmap ImageCache::blur(const QJsonObject &m, int level)
 {
     static const int sides[3] = {12, 26, 56};
     const QString key = m.value("id").toString() + QStringLiteral("#b") + QString::number(level);
-    auto it = m_blur.find(key);
-    if (it != m_blur.end())
-        return *it;
+    if (const QPixmap *cached = m_blur.object(key))
+        return *cached;
     // The poster is enough: while the picture is closed nothing sharper is asked for.
     const QPixmap px = spoiler::defocus(thumb(m), sides[qBound(0, level, 2)]);
-    m_blur.insert(key, px);
+    m_blur.insert(key, new QPixmap(px), pixmapCost(px));
     return px;
 }
 
@@ -731,9 +823,8 @@ QPixmap ImageCache::poster(const QJsonObject &m)
 QPixmap ImageCache::full(const QJsonObject &m)
 {
     const QString id = m.value("id").toString();
-    auto it = m_full.find(id);
-    if (it != m_full.end())
-        return *it;
+    if (const QPixmap *cached = m_full.object(id))
+        return *cached;
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     // Large originals are fetched only on demand; failures retry after 30 s.
     if (m.value("file").toObject().value("size").toDouble() > 25e6 || now - m_pending.value(id, 0) < 30000)
@@ -750,7 +841,8 @@ QPixmap ImageCache::full(const QJsonObject &m)
         const QImage img = reader.read();
         if (img.isNull())
             return;
-        m_full.insert(id, QPixmap::fromImage(img));
+        const QPixmap px = QPixmap::fromImage(img);
+        m_full.insert(id, new QPixmap(px), pixmapCost(px));
         m_pending.remove(id);
         emit changed();
     });
@@ -1868,10 +1960,7 @@ void MessageView::setCopyProtection(bool copy, bool forward)
 
 void MessageView::closeMediaViewers()
 {
-    for (auto *viewer : window()->findChildren<PhotoViewer *>(QString(), Qt::FindDirectChildrenOnly))
-        viewer->close();
-    for (auto *viewer : window()->findChildren<VideoViewer *>(QString(), Qt::FindDirectChildrenOnly))
-        viewer->close();
+    ::closeMediaViewers(window());
 }
 
 void MessageView::refresh()
@@ -2479,8 +2568,12 @@ void MessageView::mouseReleaseEvent(QMouseEvent *e)
             toggleText(m);
         else if (link.startsWith(QStringLiteral("mention:")))
             openMention(link.mid(8));
-        else if (!link.isEmpty())
-            QDesktopServices::openUrl(QUrl(link));
+        else if (!link.isEmpty()) {
+            const QUrl u(link);
+            if (u.scheme().compare(QLatin1String("http"), Qt::CaseInsensitive) == 0 ||
+                u.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) == 0)
+                QDesktopServices::openUrl(u);
+        }
         else if (option >= 0)
             vote(m, option);
         else if (chip >= 0 && chip < reacts.size())
@@ -2879,7 +2972,7 @@ void MessageView::openFile(const QJsonObject &m)
             return;
         }
         if (!m_copyBlocked)
-            QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+            openDownloadedAttachment(path, [this](const QString &msg) { emit toast(msg); });
     });
 }
 
@@ -2890,7 +2983,9 @@ void MessageView::saveFile(const QJsonObject &m)
     const QString name = m.value("file").toObject().value("name").toString();
     const QString id = m.value("id").toString();
     filepicker::save(this, QStringLiteral("Сохранить файл"), name, [this, id](const QString &dest) {
-        Core::instance()->call("export_file", {{"message_id", id}, {"dest", dest}}, this, [this](const QJsonValue &, const CoreError &e) {
+        Core::instance()->call("export_file", {{"message_id", id}, {"dest", dest}}, this, [this, dest](const QJsonValue &, const CoreError &e) {
+            if (e.ok())
+                markAttachmentFromInternet(dest);
             emit toast(e.ok() ? QStringLiteral("Файл сохранён") : e.message);
         });
     });

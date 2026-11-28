@@ -10,6 +10,7 @@ use libsignal_protocol::{
     SessionRecord, SessionStore, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use zeroize::Zeroize;
 
 use crate::error::{Error, Result};
 
@@ -135,7 +136,12 @@ impl Db {
             return Err(Error::Invalid("Ключ базы должен быть 32 байта".into()));
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", hex::encode(key)))?;
+        let mut hex_key = hex::encode(key);
+        let mut pragma = format!("PRAGMA key = \"x'{hex_key}'\";");
+        hex_key.zeroize();
+        let pragma_res = conn.execute_batch(&pragma);
+        pragma.zeroize();
+        pragma_res?;
         let cipher: Option<String> = conn.query_row("PRAGMA cipher_version", [], |r| r.get(0)).optional()?;
         if cipher.map(|c| c.is_empty()).unwrap_or(true) {
             return Err(Error::Db("SQLCipher backend is not available".into()));
@@ -234,14 +240,23 @@ pub struct SignalStore<'a> {
     pub tx: &'a Transaction<'a>,
     pub identity: IdentityKeyPair,
     pub registration_id: u32,
+    pub expected_user: Option<&'a str>,
 }
 
 impl<'a> SignalStore<'a> {
     pub fn new(tx: &'a Transaction<'a>) -> Result<Self> {
+        Self::with_expected_user(tx, None)
+    }
+
+    pub fn for_user(tx: &'a Transaction<'a>, user_id: &'a str) -> Result<Self> {
+        Self::with_expected_user(tx, Some(user_id))
+    }
+
+    fn with_expected_user(tx: &'a Transaction<'a>, expected_user: Option<&'a str>) -> Result<Self> {
         let id = kv_get(tx, "device_identity")?.ok_or(Error::NotLoggedIn)?;
         let identity = IdentityKeyPair::try_from(id.as_slice())?;
         let reg = kv_get_str(tx, "registration_id")?.ok_or(Error::NotLoggedIn)?;
-        Ok(SignalStore { tx, identity, registration_id: reg.parse().unwrap_or(0) })
+        Ok(SignalStore { tx, identity, registration_id: reg.parse().unwrap_or(0), expected_user })
     }
 }
 
@@ -274,11 +289,22 @@ impl IdentityKeyStore for SignalStore<'_> {
     /// A device identity is trusted only if it appears in the verified,
     /// account-signed roster of its owner (table known_devices).
     async fn is_trusted_identity(&self, address: &ProtocolAddress, identity: &IdentityKey, _d: Direction) -> libsignal_protocol::error::Result<bool> {
-        let known: Option<Vec<u8>> = self
-            .tx
-            .query_row("SELECT identity_key FROM known_devices WHERE device_id=?1", [address.name()], |r| r.get(0))
-            .optional()
-            .map_err(db_err)?;
+        let known: Option<Vec<u8>> = match self.expected_user {
+            Some(user_id) => self
+                .tx
+                .query_row(
+                    "SELECT identity_key FROM known_devices WHERE user_id=?1 AND device_id=?2",
+                    params![user_id, address.name()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?,
+            None => self
+                .tx
+                .query_row("SELECT identity_key FROM known_devices WHERE device_id=?1", [address.name()], |r| r.get(0))
+                .optional()
+                .map_err(db_err)?,
+        };
         Ok(known.is_some_and(|k| k[..] == identity.serialize()[..]))
     }
 
@@ -420,4 +446,47 @@ pub fn save_last_resort_kyber(tx: &Transaction, record: &KyberPreKeyRecord) -> R
         params![u32::from(record.id()?), record.serialize()?],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::new_device;
+
+    #[test]
+    fn signal_store_for_user_rejects_cross_user_device_id() {
+        let dir = std::env::temp_dir().join(format!("neochat-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let mut db = Db::open(db_path.to_str().unwrap(), &[1u8; 32]).unwrap();
+        let mine = new_device().unwrap();
+        let bob_dev = new_device().unwrap();
+        let eve_dev_id = bob_dev.device_id.clone();
+
+        let tx = db.conn.transaction().unwrap();
+        mine.persist(&tx).unwrap();
+        tx.execute(
+            "INSERT INTO known_devices(user_id, device_id, identity_key) VALUES (?1, ?2, ?3)",
+            params!["bob", &bob_dev.device_id, &bob_dev.identity.identity_key().serialize()[..]],
+        ).unwrap();
+
+        let addr = ProtocolAddress::new(eve_dev_id, libsignal_protocol::DeviceId::new(1).unwrap());
+        let bob_store = SignalStore::for_user(&tx, "bob").unwrap();
+        let eve_store = SignalStore::for_user(&tx, "eve").unwrap();
+        assert!(futures::executor::block_on(bob_store.is_trusted_identity(
+            &addr,
+            bob_dev.identity.identity_key(),
+            Direction::Receiving,
+        )).unwrap());
+        assert!(!futures::executor::block_on(eve_store.is_trusted_identity(
+            &addr,
+            bob_dev.identity.identity_key(),
+            Direction::Receiving,
+        )).unwrap());
+        drop(bob_store);
+        drop(eve_store);
+        tx.commit().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

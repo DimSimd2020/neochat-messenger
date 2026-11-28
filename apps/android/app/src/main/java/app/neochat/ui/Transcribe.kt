@@ -22,6 +22,7 @@ import kotlin.math.min
  */
 object Speech {
     private const val RATE = 16000
+    private const val MAX_SAMPLES = RATE * 60 * 30
     private const val CHUNK_SECONDS = 25
     private val lock = Any()
     private var recognizer: OfflineRecognizer? = null
@@ -36,26 +37,30 @@ object Speech {
             null
         } ?: return Result(null, "Не удалось прочитать звук сообщения")
         synchronized(lock) {
-            val rec = try {
-                recognizer(modelDir)
-            } catch (_: Throwable) {
-                null
-            } ?: return Result(null, "Не удалось загрузить модель распознавания. Скачайте её заново")
-            val parts = ArrayList<String>()
-            for ((from, to) in segments(samples)) {
-                val stream = rec.createStream()
-                try {
-                    stream.acceptWaveform(samples.copyOfRange(from, to), RATE)
-                    rec.decode(stream)
-                    val text = rec.getResult(stream).text.trim()
-                    if (text.isNotEmpty()) parts += text
-                } finally {
-                    stream.release()
+            try {
+                val rec = try {
+                    recognizer(modelDir)
+                } catch (_: Throwable) {
+                    null
+                } ?: return Result(null, "Не удалось загрузить модель распознавания. Скачайте её заново")
+                val parts = ArrayList<String>()
+                for ((from, to) in segments(samples)) {
+                    val stream = rec.createStream()
+                    try {
+                        stream.acceptWaveform(samples.copyOfRange(from, to), RATE)
+                        rec.decode(stream)
+                        val text = rec.getResult(stream).text.trim()
+                        if (text.isNotEmpty()) parts += text
+                    } finally {
+                        stream.release()
+                    }
                 }
+                val joined = parts.joinToString(" ").replace(Regex("\\s+"), " ").trim()
+                // The model writes in lower case without punctuation: make it read like a sentence.
+                return Result(if (joined.isEmpty()) "" else joined.replaceFirstChar { it.uppercase() }, null)
+            } finally {
+                release()
             }
-            val joined = parts.joinToString(" ").replace(Regex("\\s+"), " ").trim()
-            // The model writes in lower case without punctuation: make it read like a sentence.
-            return Result(if (joined.isEmpty()) "" else joined.replaceFirstChar { it.uppercase() }, null)
         }
     }
 
@@ -139,7 +144,7 @@ object Speech {
         var inputDone = false
         var outputDone = false
         try {
-            while (!outputDone) {
+            while (!outputDone && !out.full) {
                 if (!inputDone) {
                     val i = codec.dequeueInputBuffer(10_000)
                     if (i >= 0) {
@@ -168,14 +173,14 @@ object Speech {
                     buf.limit(info.offset + info.size)
                     if (floats) {
                         val fb = buf.asFloatBuffer()
-                        while (fb.remaining() >= channels) {
+                        while (fb.remaining() >= channels && !out.full) {
                             var sum = 0f
                             for (c in 0 until channels) sum += fb.get()
                             resampler.push(sum / channels, out)
                         }
                     } else {
                         val sb = buf.asShortBuffer()
-                        while (sb.remaining() >= channels) {
+                        while (sb.remaining() >= channels && !out.full) {
                             var sum = 0
                             for (c in 0 until channels) sum += sb.get()
                             resampler.push(sum / (32768f * channels), out)
@@ -196,8 +201,10 @@ object Speech {
     private class GrowableFloats {
         private var a = FloatArray(1 shl 16)
         private var n = 0
+        val full get() = n >= MAX_SAMPLES
         fun add(v: Float) {
-            if (n == a.size) a = a.copyOf(a.size * 2)
+            if (n >= MAX_SAMPLES) return
+            if (n == a.size) a = a.copyOf(min(a.size * 2, MAX_SAMPLES))
             a[n++] = v
         }
         fun toArray() = a.copyOf(n)

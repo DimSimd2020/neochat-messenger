@@ -70,6 +70,11 @@ protected:
 
 // ---- edit ----
 
+ComposerEdit::ComposerEdit(QWidget *parent) : QPlainTextEdit(parent)
+{
+    setProperty("neochatCustomMenu", true);
+}
+
 void ComposerEdit::keyPressEvent(QKeyEvent *e)
 {
     if (protectSelection && (e->matches(QKeySequence::Copy) || e->matches(QKeySequence::Cut))) {

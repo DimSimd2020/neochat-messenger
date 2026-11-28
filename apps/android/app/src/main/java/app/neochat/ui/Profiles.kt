@@ -48,6 +48,9 @@ class PersonProfilePage(private val act: MainActivity, private val userId: Strin
     private var before: Long? = null
     private var generation = 0
     private val items = ArrayList<JSONObject>()
+    private var screenshotBlocked = false
+    private var copyBlocked = false
+    private var closeSharedViewer: (() -> Unit)? = null
     private fun dp(n: Int) = act.dp(n)
 
     init {
@@ -95,8 +98,17 @@ class PersonProfilePage(private val act: MainActivity, private val userId: Strin
     }
     fun setBottomPadding(px:Int) = scroll.setPadding(0,0,0,px)
     override fun onShown() = load()
-    override fun onEvent(ev:JSONObject) { if (ev.str("type") in listOf("account_changed","contacts_changed","identity_changed")) load()
-        else if (ev.str("type") == "stories_changed" && category == "stories") select("stories", false) }
+    override fun onHidden() {
+        closeSharedViewer?.invoke()
+        closeSharedViewer = null
+        act.protectChat(root, false)
+    }
+    override fun onEvent(ev:JSONObject) {
+        when (ev.str("type")) {
+            "account_changed","contacts_changed","identity_changed","conversations_changed" -> load()
+            "stories_changed" -> if (category == "stories") select("stories", false)
+        }
+    }
 
     private fun action(text:String,icon:Int,go:()->Unit) = PillButton(act,text,primary=false,icon=icon).apply { setOnClickListener { go() } }
     private fun info(title:String,value:String,go:(()->Unit)?=null):LinearLayout {
@@ -109,6 +121,7 @@ class PersonProfilePage(private val act: MainActivity, private val userId: Strin
         CoreClient.call("user_profile",JSONObject().apply { userId?.let { put("user_id",it) } }) { v,e ->
             if (e!=null) return@call
             profile = v as? JSONObject ?: return@call
+            refreshProtection(profile.str("conversation_id"))
             val own = profile.optBoolean("me"); val uid = profile.str("user_id")
             name.text = profile.str("display_name").ifEmpty { "@"+profile.str("username") }
             name.personColor(profile.str("name_color"),Theme.Role.TEXT)
@@ -254,6 +267,26 @@ class PersonProfilePage(private val act: MainActivity, private val userId: Strin
         }
     }
 
+    private fun refreshProtection(convId: String) {
+        if (convId.isEmpty()) {
+            screenshotBlocked = false
+            copyBlocked = false
+            act.protectChat(root, false)
+            return
+        }
+        CoreClient.call("get_conversation", JSONObject().put("conversation_id", convId)) { v, e ->
+            if (e != null) return@call
+            val cp = (v as? JSONObject)?.optJSONObject("copy_protection")
+            screenshotBlocked = cp?.optJSONObject("screenshot")?.optBoolean("blocked") == true
+            copyBlocked = cp?.optJSONObject("copy")?.optBoolean("blocked") == true
+            act.protectChat(root, screenshotBlocked)
+            if (screenshotBlocked || copyBlocked) {
+                closeSharedViewer?.invoke()
+                closeSharedViewer = null
+            }
+        }
+    }
+
     private fun loadItems(dir: Int = 0, animated: Boolean = false) {
         val fresh = before == null
         val gen=generation;val p=JSONObject().put("user_id",profile.str("user_id")).put("kind",category).put("limit",48);before?.let {p.put("before",it)}
@@ -263,18 +296,27 @@ class PersonProfilePage(private val act: MainActivity, private val userId: Strin
             if(items.isEmpty()) content.addView(act.label("Общих ${if(category=="media") "фото" else if(category=="links") "ссылок" else "файлов"} пока нет",15f,400,Theme.Role.MUTED))
             if(category=="media") {
                 items.chunked(3).forEach { photos -> val row=LinearLayout(act)
-                    photos.forEach { m -> val image=ImageView(act).apply {scaleType=ImageView.ScaleType.CENTER_CROP;setImageBitmap(if (isSpoiler(m)) Photos.blurred(m) else Photos.thumb(m));contentDescription=if (isSpoiler(m)) "Фото скрыто, открыть фото" else "Открыть фото";setOnClickListener {showSharedPhoto(act,m)} }
+                    photos.forEach { m -> val image=ImageView(act).apply {scaleType=ImageView.ScaleType.CENTER_CROP;setImageBitmap(if (isSpoiler(m)) Photos.blurred(m) else Photos.thumb(m));contentDescription=if (isSpoiler(m)) "Фото скрыто, открыть фото" else "Открыть фото";setOnClickListener { if (!screenshotBlocked && !copyBlocked) showSharedPhoto(act,m,screenshotBlocked) { closeSharedViewer = it } } }
                         val side=(act.resources.displayMetrics.widthPixels-dp(40))/3;row.addView(image,lp(0,side,1f).apply {marginEnd=dp(4)}) }
                     repeat(3-photos.size) {row.addView(View(act),lp(0,1,1f))};content.addView(row,lp().apply {bottomMargin=dp(4)})
                 }
             } else items.forEach { m ->
                 val url=m.optJSONArray("spans")?.objects()?.firstOrNull {it.has("link")}?.str("link")
                 content.addView(action(if(category=="links") url?:m.str("text") else m.optJSONObject("file")?.str("name")?:"Файл",if(category=="links") R.drawable.ic_link else R.drawable.ic_file) {
-                    if(category=="links" && url!=null) act.startForResult(Intent(Intent.ACTION_VIEW,android.net.Uri.parse(url))) {_,_->}
-                    else CoreClient.call("download_file",JSONObject().put("message_id",m.str("id"))) { result,err ->
-                        if(err!=null)act.toast(err.message) else {
-                            val uri=app.neochat.FilesProvider.uriFor(act,File((result as JSONObject).str("path")))
-                            act.startForResult(Intent(Intent.ACTION_VIEW).setDataAndType(uri,m.optJSONObject("file")?.str("mime")?:"application/octet-stream").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) {_,_->}
+                    if(category=="links" && url!=null) {
+                        val uri = android.net.Uri.parse(url)
+                        if (uri.scheme?.lowercase() in listOf("http", "https")) {
+                            runCatching { act.startForResult(Intent(Intent.ACTION_VIEW, uri)) {_,_->} }
+                                .onFailure { act.toast("Не удалось открыть ссылку") }
+                        }
+                    } else if (!screenshotBlocked && !copyBlocked) {
+                        CoreClient.call("download_file",JSONObject().put("message_id",m.str("id")).put("external", true)) { result,err ->
+                            if(err!=null)act.toast(err.message) else if (!screenshotBlocked && !copyBlocked) {
+                                val uri=app.neochat.FilesProvider.uriFor(act,File((result as JSONObject).str("path")))
+                                runCatching {
+                                    act.startForResult(Intent(Intent.ACTION_VIEW).setDataAndType(uri,m.optJSONObject("file")?.str("mime")?:"application/octet-stream").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) {_,_->}
+                                }.onFailure { act.toast("Не удалось открыть файл") }
+                            }
                         }
                     }
                 })
@@ -296,8 +338,8 @@ fun profileQr(act:MainActivity,uid:String,name:String,avatarPath:String) {
     }
 }
 
-private fun showSharedPhoto(act:MainActivity,m:JSONObject) {
-    CoreClient.call("download_file",JSONObject().put("message_id",m.str("id"))) { v,e -> if(e!=null)act.toast(e.message) else showProfileImages(act,listOf(JSONObject().put("id",m.str("id")).put("path",(v as JSONObject).str("path"))),"",false) {} }
+private fun showSharedPhoto(act:MainActivity,m:JSONObject,protectScreenshot:Boolean=false,onOpen:((()->Unit)->Unit)?=null) {
+    CoreClient.call("download_file",JSONObject().put("message_id",m.str("id"))) { v,e -> if(e!=null)act.toast(e.message) else showProfileImages(act,listOf(JSONObject().put("id",m.str("id")).put("path",(v as JSONObject).str("path"))),"",false,protectScreenshot,onOpen) {} }
 }
 
 fun showProfilePhotos(act:MainActivity,uid:String,own:Boolean,done:()->Unit) {
@@ -305,12 +347,13 @@ fun showProfilePhotos(act:MainActivity,uid:String,own:Boolean,done:()->Unit) {
         if(e!=null)return@call act.toast(e.message)
         val photos=(v as? JSONArray)?.objects().orEmpty()
         if(photos.isEmpty()) {if(own)pickFullProfilePhotos(act,done);return@call}
-        showProfileImages(act,photos,uid,own,done)
+        showProfileImages(act,photos,uid,own,done = done)
     }
 }
 
-private fun showProfileImages(act:MainActivity,photos:List<JSONObject>,uid:String,own:Boolean,done:()->Unit) {
+private fun showProfileImages(act:MainActivity,photos:List<JSONObject>,uid:String,own:Boolean,protectScreenshot:Boolean=false,onOpen:((()->Unit)->Unit)?=null,done:()->Unit) {
     val root=FrameLayout(act).apply {setBackgroundColor(0xFA040914.toInt());isClickable=true}
+    if (protectScreenshot) act.protectChat(root, true)
     val pager=RecyclerView(act);val layout=LinearLayoutManager(act,LinearLayoutManager.HORIZONTAL,false);pager.layoutManager=layout;PagerSnapHelper().attachToRecyclerView(pager)
     class Page(val image:ZoomImageView):RecyclerView.ViewHolder(image) {var id=""}
     pager.adapter=object:RecyclerView.Adapter<Page>() {
@@ -328,7 +371,8 @@ private fun showProfileImages(act:MainActivity,photos:List<JSONObject>,uid:Strin
     if(photos.size>1) root.addView(counter,flp(WRAP,WRAP,Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {topMargin=act.topInset+act.dp(12)})
     pager.addOnScrollListener(object:RecyclerView.OnScrollListener() {override fun onScrolled(rv:RecyclerView,dx:Int,dy:Int) {val pos=layout.findFirstCompletelyVisibleItemPosition();if(pos>=0)counter.text="${pos+1} из ${photos.size}"}})
     var closed=false
-    val back:()->Boolean={if(!closed){closed=true;(root.parent as?ViewGroup)?.removeView(root)};true}
+    val back:()->Boolean={if(!closed){closed=true;act.protectChat(root,false);(root.parent as?ViewGroup)?.removeView(root)};true}
+    onOpen?.invoke { act.popBack(back); back() }
     val close=IconButton(act,R.drawable.ic_back,"Назад",glass=true);close.setOnClickListener {act.popBack(back);back()};root.addView(close,flp(act.dp(48),act.dp(48),Gravity.TOP or Gravity.START).apply {topMargin=act.topInset+act.dp(8);marginStart=act.dp(12)})
     if(own) {
         val edit=IconButton(act,R.drawable.ic_edit,"Изменить фото профиля",glass=true)

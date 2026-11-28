@@ -17,9 +17,12 @@ The manifest is signed with the offline Ed25519 key (NEOCHAT_UPDATE_KEY, default
 E:/dev/keys/update-signing.key); the core accepts only manifests signed by it.
 Files go to /var/lib/neochat/updates on the host reachable as `ssh neochat`.
 """
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -30,6 +33,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 ROOT = Path(__file__).resolve().parent.parent
 HOST = os.environ.get('NEOCHAT_HOST', 'neochat')
 FILES = {'windows': '-x64.msi', 'android': '-android.apk', 'ios': '-ios-unsigned.ipa'}
+VERSION_RE = re.compile(r'\d+(?:\.\d+)*')
+KEEP_RE = re.compile(r'NeoChat-[0-9A-Za-z.\-]+\.(msi|apk|ipa)')
 
 
 def parts(version):
@@ -49,11 +54,23 @@ def newer(candidate, current):
     return False
 
 
-def current_manifest():
-    r = subprocess.run(['ssh', HOST, 'sudo', 'cat', '/var/lib/neochat/updates/manifest.json'], capture_output=True)
+def validate_keep(names):
+    for name in names:
+        if not KEEP_RE.fullmatch(name):
+            sys.exit(f'некорректное имя файла обновления: {name!r}')
+    return names
+
+
+def read_remote_json(remote_path):
+    cmd = ' '.join(shlex.quote(a) for a in ['sudo', 'cat', remote_path])
+    r = subprocess.run(['ssh', HOST, cmd], capture_output=True)
     if r.returncode != 0 or not r.stdout.strip():
         return None
     return json.loads(r.stdout)
+
+
+def current_manifest():
+    return read_remote_json('/var/lib/neochat/updates/manifest.json')
 
 
 def entries(version, tag=''):
@@ -74,7 +91,8 @@ def entries(version, tag=''):
 
 def referenced(manifest):
     names = []
-    for section in (manifest.get('platforms') or {}, (manifest.get('channels') or {}).get('stable') or {}, (manifest.get('channels') or {}).get('beta') or {}):
+    channels = manifest.get('channels') or {}
+    for section in (manifest.get('platforms') or {}, channels.get('stable') or {}, channels.get('beta') or {}, channels.get('alpha') or {}):
         for entry in section.values():
             name = entry.get('file')
             if name and name not in names:
@@ -82,52 +100,94 @@ def referenced(manifest):
     return names
 
 
-def publish_alpha(version, notes, key):
-    built, paths = entries(version, 'alpha')
-    if not paths:
-        sys.exit('нечего публиковать')
-    r = subprocess.run(['ssh', HOST, 'sudo', 'cat', '/var/lib/neochat/updates/alpha/manifest.json'], capture_output=True)
-    current = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else {}
-    alpha = dict((current.get('channels') or {}).get('alpha') or {})
-    alpha.update(built)
-    manifest = {'notes': notes, 'channels': {'alpha': alpha}}
+def upload_and_swap(paths, manifest, key, backup_name, keep, prev_keep, subdir=''):
+    validate_keep(keep)
+    validate_keep(prev_keep)
     body = json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode()
-    keep = [e['file'] for e in alpha.values()]
-    with tempfile.TemporaryDirectory() as tmp:
-        (Path(tmp) / 'manifest.json').write_bytes(body)
-        (Path(tmp) / 'manifest.sig').write_bytes(key.sign(body))
-        subprocess.run(['ssh', HOST, 'rm -rf /tmp/neochat-update && mkdir /tmp/neochat-update'], check=True)
-        subprocess.run(['scp', '-q', *map(str, paths), str(Path(tmp) / 'manifest.json'), str(Path(tmp) / 'manifest.sig'), f'{HOST}:/tmp/neochat-update/'], check=True)
-    # Same order as the public channel: files first, the manifest last.
+    stage_cmd = ' '.join(
+        shlex.quote(a)
+        for a in ['sh', '-c', 'umask 077 && d=$(mktemp -d) && chmod 0700 "$d" && printf "%s" "$d"']
+    )
+    stage = subprocess.check_output(['ssh', HOST, stage_cmd], text=True).strip()
+    if not re.fullmatch(r'/[A-Za-z0-9._/\-]+', stage):
+        sys.exit(f'некорректный временный каталог: {stage!r}')
+    # Files first, the manifest last: clients never see a manifest for files not yet in place.
+    # The backup taken before the swap keeps the previous manifest and hardlinks its artifacts
+    # so rollback restores working installers without copying gigabytes of old builds.
     remote = '''set -euo pipefail
+stage=$1
+subdir=$2
+backup=$3
+n_keep=$4
+shift 4
+trap 'rm -rf "$stage"' EXIT
+if [ "$n_keep" -gt 0 ]; then
+  keep_files=("${@:1:$n_keep}")
+else
+  keep_files=()
+fi
+if [ "$#" -gt "$n_keep" ]; then
+  prev_files=("${@:$((n_keep + 1))}")
+else
+  prev_files=()
+fi
 D=/var/lib/neochat/updates
-backup=$1
-shift
+TARGET="$D${subdir:+/$subdir}"
+install -d -m 755 -o neochat -g neochat "$TARGET"
 install -d -m 755 /var/backups/neochat-releases
-# Only the manifests and a listing are backed up: the directory holds every build ever kept
-# (gigabytes), and tarring it froze the host through the whole publication.
 bk="/var/backups/neochat-releases/$backup"
 install -d -m 700 "$bk"
-cp -a "$D/manifest.json" "$D/manifest.sig" "$bk/" 2>/dev/null || true
-find "$D" -name 'NeoChat-*' -printf '%P %s
+cp -a "$TARGET/manifest.json" "$TARGET/manifest.sig" "$bk/" 2>/dev/null || true
+for f in "${prev_files[@]}"; do
+  [ -f "$TARGET/$f" ] && { ln "$TARGET/$f" "$bk/$f" 2>/dev/null || cp -a "$TARGET/$f" "$bk/$f"; }
+done
+find "$TARGET" -maxdepth 1 -name 'NeoChat-*' -printf '%P %s
 ' > "$bk/files.txt"
 # Keep only the five newest backups: they used to pile up until the disk was full and
 # PostgreSQL could not write any more.
 ls -1dt /var/backups/neochat-releases/updates-before-* 2>/dev/null | tail -n +6 | while read -r d; do rm -rf "$d"; done
 shopt -s nullglob
-for f in /tmp/neochat-update/NeoChat-*; do install -m 644 -o neochat -g neochat "$f" "$D/alpha/"; done
-install -m 644 -o neochat -g neochat /tmp/neochat-update/manifest.sig "$D/alpha/manifest.sig.new"
-install -m 644 -o neochat -g neochat /tmp/neochat-update/manifest.json "$D/alpha/manifest.json.new"
-mv "$D/alpha/manifest.sig.new" "$D/alpha/manifest.sig"
-mv "$D/alpha/manifest.json.new" "$D/alpha/manifest.json"
-cd "$D/alpha"
+for f in "$stage"/NeoChat-*; do install -m 644 -o neochat -g neochat "$f" "$TARGET/"; done
+install -m 644 -o neochat -g neochat "$stage/manifest.sig" "$TARGET/manifest.sig.new"
+install -m 644 -o neochat -g neochat "$stage/manifest.json" "$TARGET/manifest.json.new"
+mv "$TARGET/manifest.sig.new" "$TARGET/manifest.sig"
+mv "$TARGET/manifest.json.new" "$TARGET/manifest.json"
+cd "$TARGET"
 for f in NeoChat-*; do
   keep=0
-  for k in "$@"; do [ "$f" = "$k" ] && keep=1; done
+  for k in "${keep_files[@]}"; do [ "$f" = "$k" ] && keep=1; done
   [ "$keep" = 1 ] || rm -f "$f"
-done
-rm -rf /tmp/neochat-update'''
-    subprocess.run(['ssh', HOST, 'sudo', 'bash', '-s', '--', f'updates-before-{version}-alpha.tar.gz', *keep], input=remote.encode(), check=True)
+done'''
+    remote_cmd = ' '.join(
+        shlex.quote(a)
+        for a in ['sudo', 'bash', '-s', '--', stage, subdir, backup_name, str(len(keep)), *keep, *prev_keep]
+    )
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'manifest.json').write_bytes(body)
+            (Path(tmp) / 'manifest.sig').write_bytes(key.sign(body))
+            subprocess.run(
+                ['scp', '-q', *map(str, paths), str(Path(tmp) / 'manifest.json'), str(Path(tmp) / 'manifest.sig'), f'{HOST}:{stage}/'],
+                check=True,
+            )
+        subprocess.run(['ssh', HOST, remote_cmd], input=remote.encode(), check=True)
+    except BaseException:
+        subprocess.run(['ssh', HOST, f'rm -rf -- {shlex.quote(stage)}'], check=False)
+        raise
+
+
+def publish_alpha(version, notes, key):
+    built, paths = entries(version, 'alpha')
+    if not paths:
+        sys.exit('нечего публиковать')
+    current = read_remote_json('/var/lib/neochat/updates/alpha/manifest.json') or {}
+    alpha = dict((current.get('channels') or {}).get('alpha') or {})
+    alpha.update(built)
+    manifest = {'notes': notes, 'channels': {'alpha': alpha}}
+    keep = referenced(manifest)
+    prev_keep = referenced(current)
+    ts = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    upload_and_swap(paths, manifest, key, f'updates-before-{version}-alpha-{ts}', keep, prev_keep, subdir='alpha')
     print(f'опубликовано: {version} канал alpha (только для alpha_testers)')
     print('alpha: ' + ', '.join(f'{k} {v["version"]}' for k, v in sorted(alpha.items())))
 
@@ -136,6 +196,8 @@ def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     version = sys.argv[1]
+    if not VERSION_RE.fullmatch(version):
+        sys.exit(f'некорректная версия: {version!r}')
     notes = sys.argv[2] if len(sys.argv) > 2 else ''
     channel = sys.argv[3] if len(sys.argv) > 3 else 'stable'
     if channel not in ('stable', 'beta', 'alpha'):
@@ -172,44 +234,10 @@ def main():
             got = manifest['platforms'].get(platform) or {}
             if got.get('version') != entry.get('version') or got.get('sha256') != entry.get('sha256'):
                 sys.exit(f'beta-публикация изменила бы stable {platform}')
-    body = json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode()
     keep = referenced(manifest)
-    with tempfile.TemporaryDirectory() as tmp:
-        (Path(tmp) / 'manifest.json').write_bytes(body)
-        (Path(tmp) / 'manifest.sig').write_bytes(key.sign(body))
-        subprocess.run(['ssh', HOST, 'rm -rf /tmp/neochat-update && mkdir /tmp/neochat-update'], check=True)
-        subprocess.run(['scp', '-q', *map(str, paths), str(Path(tmp) / 'manifest.json'), str(Path(tmp) / 'manifest.sig'), f'{HOST}:/tmp/neochat-update/'], check=True)
-    # Files first, the manifest last: clients never see a manifest for files not yet in place.
-    # The backup taken before the swap is the previous manifest and the list of builds.
-    remote = '''set -euo pipefail
-D=/var/lib/neochat/updates
-backup=$1
-shift
-install -d -m 755 /var/backups/neochat-releases
-# The previous manifest and the list of builds are the rollback: artifacts are only added or
-# pruned here, and tarring gigabytes of them froze the host during the swap.
-bk="/var/backups/neochat-releases/$backup"
-install -d -m 700 "$bk"
-cp -a "$D/manifest.json" "$D/manifest.sig" "$bk/" 2>/dev/null || true
-find "$D" -name 'NeoChat-*' -printf '%P %s
-' > "$bk/files.txt"
-# Keep only the five newest backups: they used to pile up until the disk was full and
-# PostgreSQL could not write any more.
-ls -1dt /var/backups/neochat-releases/updates-before-* 2>/dev/null | tail -n +6 | while read -r d; do rm -rf "$d"; done
-shopt -s nullglob
-for f in /tmp/neochat-update/NeoChat-*; do install -m 644 -o neochat -g neochat "$f" "$D/"; done
-install -m 644 -o neochat -g neochat /tmp/neochat-update/manifest.sig "$D/manifest.sig.new"
-install -m 644 -o neochat -g neochat /tmp/neochat-update/manifest.json "$D/manifest.json.new"
-mv "$D/manifest.sig.new" "$D/manifest.sig"
-mv "$D/manifest.json.new" "$D/manifest.json"
-cd "$D"
-for f in NeoChat-*; do
-  keep=0
-  for k in "$@"; do [ "$f" = "$k" ] && keep=1; done
-  [ "$keep" = 1 ] || rm -f "$f"
-done
-rm -rf /tmp/neochat-update'''
-    subprocess.run(['ssh', HOST, 'sudo', 'bash', '-s', '--', f'updates-before-{version}-{channel}.tar.gz', *keep], input=remote.encode(), check=True)
+    prev_keep = referenced(current) if current else []
+    ts = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    upload_and_swap(paths, manifest, key, f'updates-before-{version}-{channel}-{ts}', keep, prev_keep)
     stable_versions = ', '.join(f'{k} {v.get("version")}' for k, v in sorted(manifest['platforms'].items()))
     beta_versions = ', '.join(f'{k} {v.get("version")}' for k, v in sorted(manifest['channels']['beta'].items())) or 'нет'
     print(f'опубликовано: {version} канал {channel}')

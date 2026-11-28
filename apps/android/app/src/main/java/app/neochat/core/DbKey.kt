@@ -34,7 +34,9 @@ object DbKey {
         cipher.init(Cipher.ENCRYPT_MODE, wrapKey())
         val out = cipher.iv + cipher.doFinal(key)
         // commit(): the key must be on disk before the database is created with it.
-        prefs.edit().putString("db_key", Base64.encodeToString(out, Base64.NO_WRAP)).commit()
+        check(prefs.edit().putString("db_key", Base64.encodeToString(out, Base64.NO_WRAP)).commit()) {
+            "Не удалось сохранить ключ базы данных"
+        }
         return hex(key).also { key.fill(0) }
     }
 

@@ -24,6 +24,10 @@ const (
 // caller's transaction, so numbers become visible only on commit and never leave gaps
 // that a concurrent sync could skip. Callers lock devices in sorted id order.
 func appendEvent(ctx context.Context, tx pgx.Tx, deviceID, kind string, messageID *string, payload any) (bool, error) {
+	return appendEventWithPush(ctx, tx, deviceID, kind, messageID, payload, kind == "message")
+}
+
+func appendEventWithPush(ctx context.Context, tx pgx.Tx, deviceID, kind string, messageID *string, payload any, push bool) (bool, error) {
 	var seq int64
 	err := tx.QueryRow(ctx, `UPDATE devices SET event_head=event_head+1 WHERE id=$1 AND revoked_at IS NULL RETURNING event_head`, deviceID).Scan(&seq)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -40,7 +44,7 @@ func appendEvent(ctx context.Context, tx pgx.Tx, deviceID, kind string, messageI
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO device_events(device_id, seq, event_id, kind, message_id, payload) VALUES ($1,$2,$3,$4,$5,$6)`,
 		deviceID, seq, newUUID(), kind, messageID, p)
-	if err == nil && kind == "message" {
+	if err == nil && kind == "message" && push {
 		_, err = tx.Exec(ctx, `INSERT INTO push_jobs(device_id, event_seq)
 			SELECT device_id, $2 FROM push_tokens WHERE device_id=$1 AND provider='fcm'
 			ON CONFLICT (device_id) DO UPDATE SET event_seq=EXCLUDED.event_seq, attempts=0, next_attempt_at=now()`, deviceID, seq)
@@ -226,18 +230,28 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request, a *authCtx) 
 
 // ---- WebSocket hints ----
 
+const maxWSPerDevice = 4
+
 type hub struct {
 	mu    sync.Mutex
 	conns map[string]map[*wsConn]struct{}
 	// Open connections per user: a user with any is online.
-	users map[string]int
+	users   map[string]int
+	nextSeq uint64
+	closed  bool
 }
 
 // wsConn gets nil for "sync now" and a ready JSON message for live hints
 // (typing, presence) that are never stored.
 type wsConn struct {
-	ch     chan []byte
-	cancel context.CancelFunc
+	ch        chan []byte
+	cancel    context.CancelFunc
+	userID    string
+	deviceID  string
+	sessionID string
+	family    string
+	seq       uint64
+	closing   bool
 	// A background connection (Android service waiting for messages and calls)
 	// receives hints but does not make its user appear online.
 	background bool
@@ -251,8 +265,33 @@ func newHub() *hub {
 func (h *hub) add(user, device string, c *wsConn) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed {
+		c.closing = true
+		c.cancel()
+		return false
+	}
+	h.nextSeq++
+	c.seq = h.nextSeq
 	if h.conns[device] == nil {
 		h.conns[device] = map[*wsConn]struct{}{}
+	}
+	for {
+		active := 0
+		var oldest *wsConn
+		for existing := range h.conns[device] {
+			if existing.closing {
+				continue
+			}
+			active++
+			if oldest == nil || existing.seq < oldest.seq {
+				oldest = existing
+			}
+		}
+		if active < maxWSPerDevice || oldest == nil {
+			break
+		}
+		oldest.closing = true
+		oldest.cancel()
 	}
 	h.conns[device][c] = struct{}{}
 	if c.background {
@@ -266,6 +305,9 @@ func (h *hub) add(user, device string, c *wsConn) bool {
 func (h *hub) remove(user, device string, c *wsConn) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if _, ok := h.conns[device][c]; !ok {
+		return false
+	}
 	delete(h.conns[device], c)
 	if len(h.conns[device]) == 0 {
 		delete(h.conns, device)
@@ -311,6 +353,7 @@ func (h *hub) notify(devices []string) {
 			select {
 			case c.ch <- nil:
 			default:
+				c.closing = true
 				c.cancel()
 			}
 		}
@@ -321,7 +364,68 @@ func (h *hub) disconnect(device string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for c := range h.conns[device] {
+		c.closing = true
 		c.cancel()
+	}
+}
+
+func (h *hub) disconnectSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, devConns := range h.conns {
+		for c := range devConns {
+			if c.sessionID == sessionID {
+				c.closing = true
+				c.cancel()
+			}
+		}
+	}
+}
+
+func (h *hub) disconnectFamily(family string) {
+	if family == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, devConns := range h.conns {
+		for c := range devConns {
+			if c.family == family {
+				c.closing = true
+				c.cancel()
+			}
+		}
+	}
+}
+
+func (h *hub) disconnectUser(userID string) {
+	if userID == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, devConns := range h.conns {
+		for c := range devConns {
+			if c.userID == userID {
+				c.closing = true
+				c.cancel()
+			}
+		}
+	}
+}
+
+func (h *hub) closeAll() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.closed = true
+	for _, devConns := range h.conns {
+		for c := range devConns {
+			c.closing = true
+			c.cancel()
+		}
 	}
 }
 
@@ -334,7 +438,15 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, a *authCtx
 	conn.SetReadLimit(1024)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	c := &wsConn{ch: make(chan []byte, 16), cancel: cancel, background: r.URL.Query().Get("mode") == "background"}
+	c := &wsConn{
+		ch:         make(chan []byte, 16),
+		cancel:     cancel,
+		userID:     a.UserID,
+		deviceID:   a.DeviceID,
+		sessionID:  a.SessionID,
+		family:     a.Family,
+		background: r.URL.Query().Get("mode") == "background",
+	}
 	if s.hub.add(a.UserID, a.DeviceID, c) {
 		s.presenceChanged(a.UserID)
 	}
@@ -343,7 +455,10 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, a *authCtx
 			s.presenceChanged(a.UserID)
 		}
 	}()
-	c.ch <- nil
+	select {
+	case c.ch <- nil:
+	default:
+	}
 
 	// Clients never send application data; reading detects close frames.
 	go func() {
@@ -362,6 +477,15 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, a *authCtx
 			conn.Close(websocket.StatusGoingAway, "")
 			return
 		case <-ping.C:
+			var active bool
+			if err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sessions s JOIN devices d ON d.id=s.device_id
+				WHERE s.id=$1 AND s.revoked_at IS NULL AND s.access_expires>now() AND d.revoked_at IS NULL)`, a.SessionID).Scan(&active); err != nil {
+				return
+			}
+			if !active {
+				conn.Close(websocket.StatusPolicyViolation, "session expired")
+				return
+			}
 			pctx, pc := context.WithTimeout(ctx, 10*time.Second)
 			err := conn.Ping(pctx)
 			pc()
@@ -379,13 +503,18 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, a *authCtx
 				continue
 			}
 			var head int64
-			var revoked *time.Time
-			if err := s.db.QueryRow(ctx, `SELECT event_head, revoked_at FROM devices WHERE id=$1`, a.DeviceID).Scan(&head, &revoked); err != nil || revoked != nil {
+			err := s.db.QueryRow(ctx, `SELECT d.event_head FROM devices d JOIN sessions s ON s.device_id=d.id
+				WHERE d.id=$1 AND d.revoked_at IS NULL AND s.id=$2 AND s.revoked_at IS NULL AND s.access_expires>now()`,
+				a.DeviceID, a.SessionID).Scan(&head)
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					conn.Close(websocket.StatusPolicyViolation, "session expired")
+				}
 				return
 			}
 			msg, _ := json.Marshal(map[string]string{"type": "sync.required", "head": strconv.FormatInt(head, 10)})
 			wctx, wc := context.WithTimeout(ctx, 10*time.Second)
-			err := conn.Write(wctx, websocket.MessageText, msg)
+			err = conn.Write(wctx, websocket.MessageText, msg)
 			wc()
 			if err != nil {
 				return

@@ -2303,10 +2303,13 @@ class ChatScreen(
         if (e.action == MotionEvent.ACTION_UP) {
             if (mention != null) openMention(mention.name)
             else if (link != null) {
-                try {
-                    act.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link.url)))
-                } catch (_: Exception) {
-                    act.toast("Не удалось открыть ссылку")
+                val uri = Uri.parse(link.url)
+                if (uri.scheme?.lowercase() in listOf("http", "https")) {
+                    try {
+                        act.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                    } catch (_: Exception) {
+                        act.toast("Не удалось открыть ссылку")
+                    }
                 }
             }
         }

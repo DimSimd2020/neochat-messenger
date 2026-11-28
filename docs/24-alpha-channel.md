@@ -33,7 +33,7 @@ INSERT INTO alpha_testers(user_id, username) SELECT id, username FROM users WHER
 ## Публикация
 
 1. Собрать установщик и положить его в `dist/` как `NeoChat-<версия>-alpha-x64.msi` (для телефонов `-alpha-android.apk`, `-alpha-ios-unsigned.ipa`).
-2. `python infra/publish-update.py <версия> "<заметки>" alpha`. Манифест подписывается тем же офлайн-ключом, перед заменой делается резервная копия каталога обновлений (`updates-before-<версия>-alpha.tar.gz`). Платформы, которых в этот раз нет, остаются как были.
+2. `python infra/publish-update.py <версия> "<заметки>" alpha`. Манифест подписывается тем же офлайн-ключом, перед заменой делается резервная копия каталога `updates/alpha/` (`updates-before-<версия>-alpha-<UTC>`, с `alpha/manifest.json`, `alpha/manifest.sig`, списком `files.txt` и артефактами предыдущего манифеста). Платформы, которых в этот раз нет, остаются как были.
 
 ## Проверка
 

@@ -92,6 +92,7 @@ private:
     NoticeBar *m_updateBar;
     NoticeBar *m_emailBar;
     bool m_emailPrompted = false;
+    bool m_updateBusy = false;
     QString m_updatePath;
     ui::SearchField *m_search;
     QWidget *m_searchWrap;

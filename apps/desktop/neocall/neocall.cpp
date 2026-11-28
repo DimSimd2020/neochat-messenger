@@ -336,7 +336,7 @@ private:
 
 } // namespace
 
-struct neocall : public webrtc::PeerConnectionObserver {
+struct CallState : public webrtc::PeerConnectionObserver, public std::enable_shared_from_this<CallState> {
     neocall_event_fn onEvent;
     void *ctx;
     FrameSink local, remote;
@@ -350,7 +350,7 @@ struct neocall : public webrtc::PeerConnectionObserver {
     webrtc::scoped_refptr<webrtc::RtpSenderInterface> videoSender;
     std::string cameraId;
 
-    neocall(neocall_event_fn e, neocall_frame_fn f, void *c) : onEvent(e), ctx(c), local(f, c, 0), remote(f, c, 1) {}
+    CallState(neocall_event_fn e, neocall_frame_fn f, void *c) : onEvent(e), ctx(c), local(f, c, 0), remote(f, c, 1) {}
 
     void emit(const std::string &json) {
         std::lock_guard<std::mutex> g(mu);
@@ -360,7 +360,7 @@ struct neocall : public webrtc::PeerConnectionObserver {
     // Non-trickle: the description goes out once gathering completes, or after
     // a deadline with whatever candidates were found by then.
     void sendLocalDescription() {
-        if (sentSdp || !pc) return;
+        if (closed || sentSdp || !pc) return;
         const webrtc::SessionDescriptionInterface *d = pc->local_description();
         if (!d) return;
         std::string sdp;
@@ -371,34 +371,43 @@ struct neocall : public webrtc::PeerConnectionObserver {
 
     void setLocal() {
         struct Obs : webrtc::SetLocalDescriptionObserverInterface {
-            neocall *c;
-            explicit Obs(neocall *c) : c(c) {}
+            std::weak_ptr<CallState> weak;
+            explicit Obs(std::weak_ptr<CallState> w) : weak(std::move(w)) {}
             void OnSetLocalDescriptionComplete(webrtc::RTCError e) override {
-                if (!e.ok()) return c->emit("{\"type\":\"state\",\"state\":\"failed\"}");
-                if (c->pc && c->pc->ice_gathering_state() == webrtc::PeerConnectionInterface::kIceGatheringComplete) c->sendLocalDescription();
+                auto s = weak.lock();
+                if (!s || s->closed) return;
+                if (!e.ok()) return s->emit("{\"type\":\"state\",\"state\":\"failed\"}");
+                if (s->pc && s->pc->ice_gathering_state() == webrtc::PeerConnectionInterface::kIceGatheringComplete) s->sendLocalDescription();
             }
         };
-        pc->SetLocalDescription(webrtc::make_ref_counted<Obs>(this));
-        Engine::get().signaling->PostDelayedTask([this] { sendLocalDescription(); }, webrtc::TimeDelta::Seconds(4));
+        pc->SetLocalDescription(webrtc::make_ref_counted<Obs>(weak_from_this()));
+        std::weak_ptr<CallState> weak = weak_from_this();
+        Engine::get().signaling->PostDelayedTask([weak] {
+            if (auto s = weak.lock())
+                s->sendLocalDescription();
+        }, webrtc::TimeDelta::Seconds(4));
     }
 
     void setRemote(webrtc::SdpType type, const char *sdp, bool thenAnswer) {
         auto desc = webrtc::CreateSessionDescription(type, sdp ? sdp : "");
         if (!desc) return emit("{\"type\":\"state\",\"state\":\"failed\"}");
         struct Obs : webrtc::SetRemoteDescriptionObserverInterface {
-            neocall *c;
+            std::weak_ptr<CallState> weak;
             bool answer;
-            Obs(neocall *c, bool a) : c(c), answer(a) {}
+            Obs(std::weak_ptr<CallState> w, bool a) : weak(std::move(w)), answer(a) {}
             void OnSetRemoteDescriptionComplete(webrtc::RTCError e) override {
-                if (!e.ok()) return c->emit("{\"type\":\"state\",\"state\":\"failed\"}");
-                if (answer) c->attachTracksAndAnswer();
+                auto s = weak.lock();
+                if (!s || s->closed) return;
+                if (!e.ok()) return s->emit("{\"type\":\"state\",\"state\":\"failed\"}");
+                if (answer) s->attachTracksAndAnswer();
             }
         };
-        pc->SetRemoteDescription(std::move(desc), webrtc::make_ref_counted<Obs>(this, thenAnswer));
+        pc->SetRemoteDescription(std::move(desc), webrtc::make_ref_counted<Obs>(weak_from_this(), thenAnswer));
     }
 
     // Callee: the offer created both transceivers; send our tracks on them.
     void attachTracksAndAnswer() {
+        if (closed || !pc) return;
         for (auto &t : pc->GetTransceivers()) {
             if (t->media_type() == webrtc::MediaType::AUDIO) {
                 t->sender()->SetTrack(audio.get());
@@ -467,6 +476,10 @@ struct neocall : public webrtc::PeerConnectionObserver {
     }
 };
 
+struct neocall {
+    std::shared_ptr<CallState> s;
+};
+
 NEOCALL_API char *neocall_devices(void) {
     // A failed refresh must not wipe a list Windows still has: the in-call audio
     // module sometimes reports zero devices until the call ends.
@@ -522,15 +535,13 @@ NEOCALL_API neocall *neocall_create(const neocall_config *cfg, neocall_event_fn 
         s.password = cfg->ice[i].credential ? cfg->ice[i].credential : "";
         if (!s.urls.empty()) rc.servers.push_back(s);
     }
-    auto *c = new neocall(on_event, on_frame, ctx);
-    c->cameraId = cfg->camera ? cfg->camera : "";
-    webrtc::PeerConnectionDependencies deps(c);
+    auto state = std::make_shared<CallState>(on_event, on_frame, ctx);
+    state->cameraId = cfg->camera ? cfg->camera : "";
+    webrtc::PeerConnectionDependencies deps(state.get());
     auto pc = e.factory->CreatePeerConnectionOrError(rc, std::move(deps));
-    if (!pc.ok()) {
-        delete c;
+    if (!pc.ok())
         return nullptr;
-    }
-    c->pc = pc.MoveValue();
+    state->pc = pc.MoveValue();
     webrtc::AudioOptions ao;
     // Keep echo cancellation. Do not let the engine turn analog mic-gain back on:
     // that is the control which silences the Windows microphone after a moment.
@@ -538,62 +549,84 @@ NEOCALL_API neocall *neocall_create(const neocall_config *cfg, neocall_event_fn 
     ao.auto_gain_control = false;
     ao.noise_suppression = true;
     ao.highpass_filter = true;
-    c->audio = e.factory->CreateAudioTrack("audio", e.factory->CreateAudioSource(ao).get());
-    if (cfg->video) c->startCamera();
-    return c;
+    state->audio = e.factory->CreateAudioTrack("audio", e.factory->CreateAudioSource(ao).get());
+    if (cfg->video) state->startCamera();
+    return new neocall{std::move(state)};
 }
 
 NEOCALL_API void neocall_offer(neocall *c) {
-    if (!c) return;
-    Engine::get().signaling->BlockingCall([c] {
+    if (!c || !c->s) return;
+    auto s = c->s;
+    Engine::get().signaling->BlockingCall([s] {
+        if (s->closed || !s->pc) return;
         webrtc::RtpTransceiverInit init;
         init.stream_ids = {"neocall"};
-        c->pc->AddTransceiver(c->audio, init);
-        auto vt = c->video ? c->pc->AddTransceiver(c->video, init) : c->pc->AddTransceiver(webrtc::MediaType::VIDEO, init);
-        if (vt.ok()) c->videoSender = vt.value()->sender();
-        c->setLocal();
+        s->pc->AddTransceiver(s->audio, init);
+        auto vt = s->video ? s->pc->AddTransceiver(s->video, init) : s->pc->AddTransceiver(webrtc::MediaType::VIDEO, init);
+        if (vt.ok()) s->videoSender = vt.value()->sender();
+        s->setLocal();
     });
 }
 
 NEOCALL_API void neocall_answer(neocall *c, const char *offer_sdp) {
-    if (!c) return;
+    if (!c || !c->s) return;
+    auto s = c->s;
     std::string sdp = offer_sdp ? offer_sdp : "";
-    Engine::get().signaling->BlockingCall([c, &sdp] { c->setRemote(webrtc::SdpType::kOffer, sdp.c_str(), true); });
+    Engine::get().signaling->BlockingCall([s, &sdp] {
+        if (s->closed || !s->pc) return;
+        s->setRemote(webrtc::SdpType::kOffer, sdp.c_str(), true);
+    });
 }
 
 NEOCALL_API void neocall_set_answer(neocall *c, const char *answer_sdp) {
-    if (!c) return;
+    if (!c || !c->s) return;
+    auto s = c->s;
     std::string sdp = answer_sdp ? answer_sdp : "";
-    Engine::get().signaling->BlockingCall([c, &sdp] { c->setRemote(webrtc::SdpType::kAnswer, sdp.c_str(), false); });
+    Engine::get().signaling->BlockingCall([s, &sdp] {
+        if (s->closed || !s->pc) return;
+        s->setRemote(webrtc::SdpType::kAnswer, sdp.c_str(), false);
+    });
 }
 
 NEOCALL_API void neocall_set_mic(neocall *c, int enabled) {
-    if (c && c->audio) c->audio->set_enabled(enabled != 0);
+    if (!c || !c->s) return;
+    auto s = c->s;
+    Engine::get().signaling->BlockingCall([s, enabled] {
+        webrtc::scoped_refptr<webrtc::AudioTrackInterface> audio;
+        {
+            std::lock_guard<std::mutex> g(s->mu);
+            if (!s->closed) audio = s->audio;
+        }
+        if (audio) audio->set_enabled(enabled != 0);
+    });
 }
 
 NEOCALL_API int neocall_set_camera(neocall *c, int enabled) {
-    if (!c) return 0;
-    return Engine::get().signaling->BlockingCall([c, enabled] {
-        if (enabled) return c->startCamera() ? 1 : 0;
-        c->stopCamera();
+    if (!c || !c->s) return 0;
+    auto s = c->s;
+    return Engine::get().signaling->BlockingCall([s, enabled] {
+        if (s->closed) return 0;
+        if (enabled) return s->startCamera() ? 1 : 0;
+        s->stopCamera();
         return 0;
     });
 }
 
 NEOCALL_API void neocall_destroy(neocall *c) {
     if (!c) return;
+    std::shared_ptr<CallState> s = std::move(c->s);
+    delete c;
+    if (!s) return;
     {
-        std::lock_guard<std::mutex> g(c->mu);
-        c->closed = true;
+        std::lock_guard<std::mutex> g(s->mu);
+        s->closed = true;
     }
-    c->local.stop();
-    c->remote.stop();
-    Engine::get().signaling->BlockingCall([c] {
-        c->stopCamera();
-        if (c->pc) c->pc->Close();
-        c->pc = nullptr;
-        c->audio = nullptr;
+    s->local.stop();
+    s->remote.stop();
+    Engine::get().signaling->BlockingCall([s] {
+        s->stopCamera();
+        if (s->pc) s->pc->Close();
+        s->pc = nullptr;
+        s->audio = nullptr;
     });
-    // Delayed tasks posted for this call run on the signaling thread; delete there after them.
-    Engine::get().signaling->PostDelayedTask([c] { delete c; }, webrtc::TimeDelta::Seconds(5));
 }

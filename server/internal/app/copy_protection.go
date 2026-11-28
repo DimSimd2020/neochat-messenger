@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -34,27 +35,43 @@ func (s *Server) handleCopyProtection(w http.ResponseWriter, r *http.Request, a 
 		return
 	}
 	ctx, id := r.Context(), r.PathValue("id")
+	if !isUUID(id) {
+		s.fail(w, r, errNotFound)
+		return
+	}
+	if !s.limits.allow("copy:"+a.UserID+":"+id, 20, time.Minute) {
+		s.fail(w, r, errRateLimited(time.Minute))
+		return
+	}
 	var policy copyProtection
 	var notify []string
 	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		notify = nil
+		var kind string
 		var archived bool
-		err := tx.QueryRow(ctx, `SELECT c.copy_protection, c.archived FROM conversations c
-			JOIN memberships m ON m.conversation_id=c.id AND m.user_id=$2
-			WHERE c.id=$1 FOR UPDATE OF c`, nullUUID(id), a.UserID).Scan(&policy, &archived)
+		err := tx.QueryRow(ctx, `SELECT c.kind, c.copy_protection, c.archived FROM conversations c WHERE c.id=$1 FOR UPDATE`, id).
+			Scan(&kind, &policy, &archived)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errNotFound
 		}
 		if err != nil {
 			return err
 		}
-		// Recheck membership after taking the lock shared with membership changes.
-		var member bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM memberships
-			WHERE conversation_id=$1 AND user_id=$2)`, id, a.UserID).Scan(&member); err != nil {
+		var role string
+		var muted bool
+		err = tx.QueryRow(ctx, `SELECT role, COALESCE(muted_until > now(), false) FROM memberships WHERE conversation_id=$1 AND user_id=$2`, id, a.UserID).
+			Scan(&role, &muted)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errNotFound
+		}
+		if err != nil {
 			return err
 		}
-		if !member {
-			return errNotFound
+		if kind == "channel" && role != "owner" && role != "admin" && (req.Action == "block" || req.Action == "allow") {
+			return errf(403, "admin_required", "Настройки копирования в канале меняют владелец и админы")
+		}
+		if req.Action == "block" && muted && role == "member" {
+			return errf(403, "muted", "Вам запрещено изменять настройки копирования")
 		}
 		if archived {
 			return errf(409, "conversation_archived", "Беседа архивирована")
@@ -76,7 +93,7 @@ func (s *Server) handleCopyProtection(w http.ResponseWriter, r *http.Request, a 
 			if !blocked {
 				return nil
 			}
-			if rule.By != a.UserID {
+			if rule.By != a.UserID && !(kind == "channel" && role == "owner") {
 				return errf(403, "copy_protection_owner_required", "Разрешить действие может тот, кто его запретил")
 			}
 			delete(policy.Rules, req.Rule)
