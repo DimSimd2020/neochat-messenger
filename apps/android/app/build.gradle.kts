@@ -32,8 +32,8 @@ android {
         minSdk = 26
         targetSdk = 35
         testInstrumentationRunner = "app.neochat.ui.InteractionInstrumentation"
-        versionCode = 74
-        versionName = "0.7.6.4"
+        versionCode = 76
+        versionName = "0.7.6.6"
         buildConfigField("boolean", "NEOCHAT_DISABLE_ALPHA", disableAlphaUpdates.toString())
     }
 
