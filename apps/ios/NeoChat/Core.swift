@@ -50,8 +50,6 @@ final class Core {
         }
     }
 
-    var isOpen: Bool { handle != nil }
-
     func open() throws {
         if handle != nil { return }
         let dir = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)

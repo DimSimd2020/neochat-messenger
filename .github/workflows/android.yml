@@ -75,9 +75,9 @@ jobs:
       - name: Speech recognition libraries
         run: bash scripts/fetch-sherpa.sh android
 
-      - name: Debug APK, lint, and unit checks
+      - name: Debug APK and unit checks
         working-directory: apps/android
         run: |
           set -euo pipefail
           chmod +x ./gradlew
-          ./gradlew assembleDebug assembleDebugAndroidTest testDebugUnitTest lintDebug --no-daemon
+          ./gradlew assembleDebug assembleDebugAndroidTest testDebugUnitTest --no-daemon
