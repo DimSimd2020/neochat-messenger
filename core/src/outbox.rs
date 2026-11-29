@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use futures::executor::block_on;
 use libsignal_protocol::{
-    DeviceId, IdentityKey, PreKeyBundle, ProtocolAddress, PublicKey, kem, message_encrypt, process_prekey_bundle,
+    DeviceId, IdentityKey, PreKeyBundle, ProtocolAddress, PublicKey, SessionRecord, SessionUsabilityRequirements, kem, message_encrypt, process_prekey_bundle,
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -412,12 +412,18 @@ impl Inner {
         let conv = {
             let mut db = self.db();
             let tx = db.conn.transaction()?;
-            let status: Option<String> = tx.query_row("SELECT status FROM messages WHERE id=?1", [id], |r| r.get(0)).optional()?;
+            let (status, error): (String, Option<String>) = tx
+                .query_row("SELECT status, error FROM messages WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+                .ok_or_else(|| Error::Invalid("Сообщение не найдено".into()))?;
             let n = tx.execute(
                 "UPDATE outbox SET next_at=0, attempts=0, request=CASE WHEN ?2='failed' THEN NULL ELSE request END WHERE id=?1",
-                params![id, status.as_deref().unwrap_or("")],
+                params![id, status],
             )?;
             if n == 0 {
+                if status == "failed" {
+                    return Err(Error::Invalid(error.unwrap_or_else(|| "Не удалось отправить сообщение".into())));
+                }
                 return Err(Error::Invalid("Сообщение уже отправлено".into()));
             }
             tx.execute("UPDATE messages SET status='queued', error=NULL WHERE id=?1", [id])?;
@@ -586,16 +592,21 @@ impl Inner {
         if recipients.is_empty() {
             return Err(Error::Invalid("В беседе нет получателей".into()));
         }
-        // Claim bundles for devices without a session, grouped by user.
+        // Signal stops using an unacknowledged sender chain after it expires.
+        // Renew just that device's session using a fresh bundle.
+        let now = SystemTime::now();
         let mut missing: std::collections::BTreeMap<String, Vec<String>> = Default::default();
         {
             let db = self.db();
             for r in &recipients {
                 let d = s(r, "device_id")?;
-                let has: bool = db.conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE address=?1)", [d], |x| x.get(0))?;
-                if !has {
-                    missing.entry(s(r, "user_id")?.to_string()).or_default().push(d.to_string());
+                let record: Option<Vec<u8>> = db.conn.query_row("SELECT record FROM sessions WHERE address=?1", [d], |x| x.get(0)).optional()?;
+                if let Some(record) = record
+                    && SessionRecord::deserialize(&record)?.has_usable_sender_chain(now, SessionUsabilityRequirements::NotStale)?
+                {
+                    continue;
                 }
+                missing.entry(s(r, "user_id")?.to_string()).or_default().push(d.to_string());
             }
         }
         let mut bundles = Vec::new();
@@ -633,14 +644,14 @@ impl Inner {
                 return Err(Error::Crypto("Ключ устройства собеседника не совпадает с подписанным списком".into()));
             }
             let mut idstore = SignalStore::for_user(&tx, user)?;
-            block_on(process_prekey_bundle(&address(dev), &local, &mut sessions, &mut idstore, &bundle, SystemTime::now(), &mut rng))?;
+            block_on(process_prekey_bundle(&address(dev), &local, &mut sessions, &mut idstore, &bundle, now, &mut rng))?;
         }
         let mut out = Vec::with_capacity(recipients.len());
         for r in &recipients {
             let user = s(r, "user_id")?;
             let dev = s(r, "device_id")?;
             let mut idstore = SignalStore::for_user(&tx, user)?;
-            let ct = block_on(message_encrypt(&plaintext, &address(dev), &local, &mut sessions, &mut idstore, SystemTime::now(), &mut rng))?;
+            let ct = block_on(message_encrypt(&plaintext, &address(dev), &local, &mut sessions, &mut idstore, now, &mut rng))?;
             let mut wire = vec![ct.message_type() as u8];
             wire.extend_from_slice(ct.serialize());
             out.push(json!({"target_device_id": dev, "ciphertext": b64(&wire)}));
@@ -1356,9 +1367,11 @@ mod tests {
             db.conn.execute(
                 "INSERT INTO messages(id, conversation_id, sender_user_id, outgoing, kind, body, status, sent_at)
                  VALUES ('m-queued', 'c1', 'me', 1, 'text', 'hi', 'queued', 1),
-                        ('m-failed', 'c1', 'me', 1, 'text', 'hi2', 'failed', 2)",
+                        ('m-failed', 'c1', 'me', 1, 'text', 'hi2', 'failed', 2),
+                        ('m-rejected', 'c1', 'me', 1, 'text', 'hi3', 'failed', 3)",
                 [],
             ).unwrap();
+            db.conn.execute("UPDATE messages SET error='Группа архивирована' WHERE id='m-rejected'", []).unwrap();
             db.conn.execute(
                 "INSERT INTO outbox(id, conversation_id, payload, request, visible, next_at, attempts, created_at)
                  VALUES ('m-queued', 'c1', x'7b7d', x'deadbeef', 1, 9999, 3, 1),
@@ -1390,6 +1403,8 @@ mod tests {
         assert_eq!(req_failed, None);
         assert_eq!(next_at, 0);
         assert_eq!(status_failed, "queued");
+        let rejected = core.inner.retry_message(&json!({"message_id": "m-rejected"})).unwrap_err();
+        assert_eq!(rejected.message(), "Группа архивирована");
 
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();

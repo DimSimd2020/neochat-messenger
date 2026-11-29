@@ -212,6 +212,71 @@ fn direct_chat_restart_receipts_and_dedupe() {
     assert_eq!(bob.texts(&cid).len(), 3);
 }
 
+#[test]
+fn reply_renews_expired_session_for_another_own_device() {
+    use futures::executor::block_on;
+    use libsignal_protocol::{
+        DeviceId, GenericSignedPreKey, IdentityKeyPair, InMemSignalProtocolStore, KyberPreKeyRecord, PreKeyBundle,
+        ProtocolAddress, SessionStore, SessionUsabilityRequirements, SignedPreKeyRecord, process_prekey_bundle,
+    };
+    use std::time::SystemTime;
+
+    let Some(e) = env() else { return };
+    let (alice, _) = register(&e, &uname("alice"));
+    let bname = uname("bob");
+    let (bob, _) = register(&e, &bname);
+    let phone = Client::new();
+    phone.call("login", json!({"server": e.server, "username": bname, "password": "correct horse battery", "device_name": "phone", "platform": "android"}));
+    phone.sync();
+    bob.sync();
+
+    let bob_core = &bob.core.as_ref().unwrap().inner;
+    let phone_core = &phone.core.as_ref().unwrap().inner;
+    let (_, bob_device) = bob_core.me().unwrap();
+    let (bob_user, phone_device) = phone_core.me().unwrap();
+    // Seed a real Signal session with an expired timestamp, as if the second
+    // device had never acknowledged a message. Keep Alice's session independent.
+    let bundle = {
+        let db = phone_core.db();
+        let read = |sql| db.conn.query_row::<Vec<u8>, _, _>(sql, [], |r| r.get(0)).unwrap();
+        let identity = IdentityKeyPair::try_from(read("SELECT v FROM kv WHERE k='device_identity'").as_slice()).unwrap();
+        let spk = SignedPreKeyRecord::deserialize(&read("SELECT record FROM signed_prekeys ORDER BY id DESC LIMIT 1")).unwrap();
+        let kpk = KyberPreKeyRecord::deserialize(&read("SELECT record FROM kyber_prekeys WHERE last_resort=1")).unwrap();
+        let reg = std::str::from_utf8(&read("SELECT v FROM kv WHERE k='registration_id'")).unwrap().parse().unwrap();
+        PreKeyBundle::new(reg, DeviceId::new(1).unwrap(), None, spk.id().unwrap(), spk.public_key().unwrap(), spk.signature().unwrap(),
+            kpk.id().unwrap(), kpk.public_key().unwrap(), kpk.signature().unwrap(), *identity.identity_key()).unwrap()
+    };
+    {
+        let db = bob_core.db();
+        let identity: Vec<u8> = db.conn.query_row("SELECT v FROM kv WHERE k='device_identity'", [], |r| r.get(0)).unwrap();
+        let reg: Vec<u8> = db.conn.query_row("SELECT v FROM kv WHERE k='registration_id'", [], |r| r.get(0)).unwrap();
+        let mut store = InMemSignalProtocolStore::new(IdentityKeyPair::try_from(identity.as_slice()).unwrap(), std::str::from_utf8(&reg).unwrap().parse().unwrap()).unwrap();
+        let local = ProtocolAddress::new(bob_device, DeviceId::new(1).unwrap());
+        let remote = ProtocolAddress::new(phone_device.clone(), DeviceId::new(1).unwrap());
+        block_on(process_prekey_bundle(&remote, &local, &mut store.session_store, &mut store.identity_store, &bundle, SystemTime::UNIX_EPOCH, &mut rand::rng())).unwrap();
+        let session = block_on(store.load_session(&remote)).unwrap().unwrap();
+        assert!(!session.has_usable_sender_chain(SystemTime::now(), SessionUsabilityRequirements::NotStale).unwrap());
+        db.conn.execute("INSERT INTO sessions(address, record) VALUES (?1, ?2)", rusqlite::params![phone_device, session.serialize().unwrap()]).unwrap();
+    }
+
+    alice.call("resolve_contact", json!({"username": bname}));
+    let chat = alice.call("open_direct", json!({"user_id": bob_user}));
+    let cid = chat["id"].as_str().unwrap();
+    alice.call("send_text", json!({"conversation_id": cid, "text": "входящее"}));
+    alice.sync();
+    bob.sync();
+    assert_eq!(bob.texts(cid), vec!["входящее"]);
+
+    bob.call("send_text", json!({"conversation_id": cid, "text": "ответ"}));
+    bob.sync();
+    let reply = bob.messages(cid).pop().unwrap();
+    assert_eq!(reply["status"], "sent", "send error: {}", reply["error"]);
+    alice.sync();
+    phone.sync();
+    assert_eq!(alice.texts(cid), vec!["входящее", "ответ"]);
+    assert_eq!(phone.texts(cid), vec!["входящее", "ответ"]);
+}
+
 /// A message from a device the receiver cannot vouch for becomes a placeholder, but its ciphertext is
 /// kept: once the device is trusted, decryption by hand, on schedule or from the server's feed brings it back.
 #[test]
