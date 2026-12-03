@@ -365,6 +365,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private var editTarget: JSON?
     private var savedDraft = ""
     private weak var cancelButton: UIButton?
+    private var checklistPending = Set<String>()
     private var blocked = false
     private let goneLabel = label("", 15, color: Theme.muted)
     private var previewURL: URL?
@@ -1737,6 +1738,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         case .msg(let m, let first, let last):
             let c = tableView.dequeueReusableCell(withIdentifier: "b", for: indexPath) as! BubbleCell
             if let back = navigationController?.interactivePopGestureRecognizer { c.prioritizeBackGesture(back) }
+            c.onChecklistChange = blocked || composer.isHidden ? nil : { [weak self] i, checked in
+                self?.setChecklistItem(m, i, checked)
+            }
             c.bind(m, group: group, first: first, last: last)
             c.onRetry = { [weak self] in self?.retry(m) }
             c.onFail = { [weak self] why in self?.toast(why) }
@@ -1910,6 +1914,17 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         let mine = m.arr("reactions").first { $0.bool("mine") }?.str("emoji")
         Core.shared.call("react", ["message_id": m.str("id"), "emoji": e == mine ? "" : e]) { [weak self] r in
             if case .failure(let err) = r { self?.toast(err.message) }
+        }
+    }
+
+    private func setChecklistItem(_ m: JSON, _ index: Int, _ checked: Bool) {
+        let id = m.str("id")
+        guard !blocked, m.bool("outgoing"), checklistPending.insert(id).inserted else { return }
+        Core.shared.call("set_checklist_item", ["message_id": id, "index": index, "checked": checked]) { [weak self] r in
+            guard let self else { return }
+            self.checklistPending.remove(id)
+            if case .failure(let e) = r { self.toast(e.message) }
+            self.scheduleReload()
         }
     }
 
@@ -2212,6 +2227,7 @@ final class BubbleCell: UITableViewCell {
     private let fileMeta = label("", 13)
     private let text = label("", 17)
     private let emojiRow = UIStackView()
+    private let checklist = UIStackView()
     private let poll = UIStackView()
     private let pollQuestion = label("", 17, .semibold)
     private let pollInfo = label("", 13)
@@ -2230,6 +2246,7 @@ final class BubbleCell: UITableViewCell {
     var onRetry: (() -> Void)?
     var onPhoto: (() -> Void)?
     var onVote: ((Int) -> Void)?
+    var onChecklistChange: ((Int, Bool) -> Void)?
     private let doubleTap = UITapGestureRecognizer()
     private let replyPan = UIPanGestureRecognizer()
     private let replyPanDelegate = ReplySwipeDelegate()
@@ -2395,7 +2412,9 @@ final class BubbleCell: UITableViewCell {
         emojiRow.spacing = 4
         emojiRow.alignment = .center
         emojiRow.isHidden = true
-        [fwd, quote, fileRow, voiceRow, emojiRow, text, transText, transButton, poll, reactRow, metaRow].forEach(inner.addArrangedSubview)
+        checklist.axis = .vertical
+        checklist.spacing = 2
+        [fwd, quote, fileRow, voiceRow, emojiRow, text, checklist, transText, transButton, poll, reactRow, metaRow].forEach(inner.addArrangedSubview)
         inner.setCustomSpacing(6, after: reactRow)
         bubbleTap.addTarget(self, action: #selector(tapped(_:)))
         bubbleTapDelegate.photo = photo
@@ -2790,7 +2809,8 @@ final class BubbleCell: UITableViewCell {
             text.attributedText = richText(m, size: Prefs.textSize, color: fg, outgoing: out && !big)
         }
         bindReactions(m.arr("reactions"), out: out && !big, fg: fg)
-        text.isHidden = body.isEmpty || kind == "poll"
+        let hasChecklist = bindChecklist(m, fg: fg, muted: muted)
+        text.isHidden = body.isEmpty || kind == "poll" || hasChecklist
         bindEmojiRow(big ? AnimatedEmoji.keys(for: body) : nil)
         let st = m.str("status")
         meta.text = (m.bool("edited") ? "изменено " : "") + hhmm(m.int64("sent_at"))
@@ -2803,8 +2823,8 @@ final class BubbleCell: UITableViewCell {
         delivery.color = st == "failed" ? Theme.warning : (big ? Theme.muted : (st == "read" ? .white : muted))
         delivery.alpha = st == "delivered" ? 0.75 : 1
         retry.isHidden = !(out && st == "failed")
-        // Poll answers stay separate buttons for VoiceOver.
-        isAccessibilityElement = kind != "poll"
+        // Poll answers and checklist items are separate controls for VoiceOver.
+        isAccessibilityElement = kind != "poll" && !hasChecklist
         var a = m.str("sender_name") + ", " + hhmm(m.int64("sent_at")) + ": "
         if image { a += "фото. " }
         else if voiceMsg { a += "голосовое сообщение, " + Videos.clock(m.obj("file")?.int64("duration") ?? 0) + ". " }
@@ -2868,6 +2888,56 @@ final class BubbleCell: UITableViewCell {
             }
             reactRow.insertArrangedSubview(b, at: i)
         }
+    }
+
+    private func bindChecklist(_ m: JSON, fg: UIColor, muted: UIColor) -> Bool {
+        checklist.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let widget = m.obj("widget") ?? [:]
+        let items = widget.arr("items")
+        guard m.str("kind") == "text", widget.str("kind") == "checklist", (1...12).contains(items.count) else {
+            checklist.isHidden = true
+            return false
+        }
+        let editable = m.bool("outgoing") && onChecklistChange != nil &&
+            !["queued", "sending", "failed"].contains(m.str("status"))
+        let completed = items.filter { $0.bool("checked") }.count
+        let heading = label("Чек-лист · \(completed) из \(items.count)", 13, .semibold, color: muted)
+        checklist.addArrangedSubview(heading)
+        let markColor: UIColor = m.bool("outgoing") ? .white : Theme.accent
+        for (i, item) in items.enumerated() {
+            let checked = item.bool("checked")
+            let row = UIControl()
+            let mark = UIImageView(image: UIImage(systemName: checked ? "checkmark.square.fill" : "square"))
+            mark.tintColor = markColor
+            mark.contentMode = .scaleAspectFit
+            mark.widthAnchor.constraint(equalToConstant: 21).isActive = true
+            let title = label(item.str("text"), Prefs.textSize, .regular, color: fg)
+            title.numberOfLines = 0
+            let line = UIStackView(arrangedSubviews: [mark, title])
+            line.alignment = .center
+            line.spacing = 8
+            line.isUserInteractionEnabled = false
+            line.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(line)
+            NSLayoutConstraint.activate([
+                line.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+                line.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+                line.topAnchor.constraint(equalTo: row.topAnchor, constant: 4),
+                line.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -4),
+                row.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            ])
+            row.isAccessibilityElement = true
+            row.accessibilityLabel = item.str("text")
+            row.accessibilityValue = checked ? "Выполнено" : "Не выполнено"
+            row.accessibilityTraits = editable ? .button : .staticText
+            row.isEnabled = editable
+            if editable {
+                row.addAction(UIAction { [weak self] _ in self?.onChecklistChange?(i, !checked) }, for: .touchUpInside)
+            }
+            checklist.addArrangedSubview(row)
+        }
+        checklist.isHidden = false
+        return true
     }
 
     private func bindPoll(_ m: JSON, fg: UIColor, muted: UIColor) {
