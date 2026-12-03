@@ -122,6 +122,8 @@ pub fn may_post(conn: &rusqlite::Connection, conv: &str, sender: &str, kind: &st
         "pin" => r.kind == "direct" || r.is_admin(sender),
         "poll_vote" | "poll_close" => r.kind == "group" || r.kind == "channel",
         "story_change" | "story_feedback" => r.kind == "direct",
+        "p2p_file" => r.kind == "direct" && r.members.len() == 2,
+        "neoremote" => r.kind == "channel" && r.owner.as_deref() == Some(sender) && r.members.len() == 1,
         "reaction" | "delete" | "edit" | "receipt" | "call" => true,
         _ => false,
     }

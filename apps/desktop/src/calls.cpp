@@ -616,14 +616,15 @@ void CallController::createMedia(const QJsonArray &ice, bool video, const QStrin
     const QByteArray input = settings.value("calls/input").toString().toUtf8();
     const QByteArray output = settings.value("calls/output").toString().toUtf8();
     const QByteArray camera = settings.value("calls/camera").toString().toUtf8();
+    const int position = settings.value("calls/spatialVoice", 0).toInt();
     const QByteArray sdp = offer.toUtf8();
     const bool mic = m_mic;
-    m_pool.start([media, servers, input, output, camera, sdp, video, mic] {
+    m_pool.start([media, servers, input, output, camera, sdp, video, mic, position] {
         std::vector<neocall_ice> list;
         for (const auto &s : servers)
             list.push_back({s.urls.constData(), s.user.constData(), s.pass.constData()});
         neocall_config cfg{list.data(), int(list.size()), 0, input.constData(), output.constData(), camera.constData()};
-        media->nc = neocall_create(&cfg, &mediaEvent, &mediaFrame, media.get());
+        media->nc = neocall_create_with_spatial_voice(&cfg, position, &mediaEvent, &mediaFrame, media.get());
         if (!media->nc) {
             postMediaEvent(media->gen, {{"type", "state"}, {"state", "failed"}});
             return;
@@ -660,7 +661,10 @@ void CallController::onMediaEvent(quint64 gen, const QJsonObject &ev)
         return;
     const QString type = ev.value("type").toString();
     const QString id = m_call.value("call_id").toString();
-    if (type == "local_sdp") {
+    if (type == "spatial_voice_unavailable") {
+        if (toast)
+            toast(QStringLiteral("Стерео недоступно: звонок продолжится с обычным звуком."));
+    } else if (type == "local_sdp") {
         const bool outgoing = m_call.value("outgoing").toBool();
         Core::instance()->call(outgoing ? "call_offer" : "call_answer", {{"call_id", id}, {"sdp", ev.value("sdp")}}, this,
                                [this, id, outgoing](const QJsonValue &, const CoreError &e) {

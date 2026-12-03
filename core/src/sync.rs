@@ -79,6 +79,7 @@ impl Inner {
     pub fn worker_loop(self: Arc<Self>) {
         let mut ws: Option<std::thread::JoinHandle<()>> = None;
         while !self.shutdown.load(Ordering::SeqCst) {
+            self.sweep_p2p();
             if self.logged_in() {
                 if self.ws_mode().is_some() && !self.ws_active.load(Ordering::SeqCst) {
                     if let Some(h) = ws.take() {
@@ -404,6 +405,8 @@ impl Inner {
         // View-once files somebody else has just opened: their local copies go after the commit.
         let mut seen: Vec<(String, bool)> = Vec::new();
         let mut service: Option<(Payload, String)> = None;
+        let mut remote_event = None;
+        let mut p2p_signal = None;
         let payload = payload.map(|p| {
             if crate::groups::may_post(&tx, &conv, &sender, &p.kind) { Some(p) } else { None }
         });
@@ -570,6 +573,12 @@ impl Inner {
                         service = Some((p.clone(), body));
                     }
                 }
+                "p2p_file" => {
+                    p2p_signal = crate::p2p_sessions::receive(&tx, &p, &me, &my_dev, now)?;
+                }
+                "neoremote" => {
+                    remote_event = crate::remote_signal::receive(&tx, &p, &me, &my_dev, now)?;
+                }
                 "call" => {
                     if let Some(body) = p.call.clone() {
                         stats.calls.push(crate::calls::Signal { sender: sender.clone(), sdev: sdev.clone(), conv: conv.clone(), ts: p.ts, body });
@@ -586,6 +595,12 @@ impl Inner {
         tx.execute("INSERT OR IGNORE INTO processed(event_id, at) VALUES (?1, ?2)", params![event_id, now])?;
         tx.commit()?;
         drop(db);
+        if let Some(signal) = p2p_signal {
+            self.apply_p2p_signal(signal);
+        }
+        if let Some(event) = remote_event {
+            self.emit(event);
+        }
         if let Some((p, body)) = service {
             self.store_service(&p, &body, sender == me)?;
         }

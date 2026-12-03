@@ -114,7 +114,7 @@ impl Inner {
     }
 
     /// TURN credentials from the server, cached until shortly before they expire.
-    fn ice_servers(&self) -> Result<Value> {
+    pub(crate) fn ice_servers(&self) -> Result<Value> {
         if let Some((v, until)) = self.ice_cache.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             if until > now_ms() {
                 return Ok(v);

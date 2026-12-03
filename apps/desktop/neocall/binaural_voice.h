@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace neo::audio {
 
@@ -69,6 +70,37 @@ private:
     // 0.65 ms at 96 kHz is at most 62.4 samples; interpolation needs one more.
     std::array<float, 128> history_{};
     std::size_t head_ = 0;
+};
+
+// Converts the existing call stereo frame in place only when the device
+// actually requests stereo; ordinary and mismatched frames pass untouched.
+class CallBinauralRenderer {
+public:
+    void reset() { voice_.reset(); }
+
+    void render(int position, unsigned channels, unsigned rate, std::size_t count,
+                std::int16_t *samples) {
+        if (!position || channels != 2 || rate < 8000 || rate > 96000 ||
+            count != rate / 100 || count > mono_.size() || !samples) {
+            reset();
+            return;
+        }
+        if (!voice_ || rate_ != rate || position_ != position) {
+            rate_ = rate;
+            position_ = position;
+            voice_.emplace(rate);
+            voice_->setPosition(position < 0 ? -45.f : 45.f, 1.f);
+        }
+        for (std::size_t i = 0; i < count; ++i)
+            mono_[i] = std::int16_t((int(samples[2 * i]) + int(samples[2 * i + 1])) / 2);
+        voice_->process(mono_.data(), samples, count);
+    }
+
+private:
+    unsigned rate_ = 0;
+    int position_ = 0;
+    std::array<std::int16_t, 960> mono_{};
+    std::optional<BinauralVoice> voice_;
 };
 
 } // namespace neo::audio

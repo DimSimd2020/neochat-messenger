@@ -19,7 +19,9 @@ public final class P2pDataChannel implements DataChannel.Observer, AutoCloseable
     private static final int MAX_QUEUED_FRAMES = 16;
     private static final long MAX_QUEUED_BYTES = MAX_QUEUED_FRAMES * FRAME_BYTES;
     private static final long MAX_CIPHERTEXT_BYTES = (32L << 30) + (8L << 20);
-    private static final String PREFIX = "neochat.p2p-file-v1.";
+    // V2 adds receiver-issued sliding-window credits; v1 peers never see v2 ciphertext.
+    private static final String PREFIX = "neochat.p2p-file-v2.";
+    private static final int CREDIT_BYTES = Long.BYTES;
 
     @FunctionalInterface
     public interface CiphertextSink {
@@ -29,6 +31,8 @@ public final class P2pDataChannel implements DataChannel.Observer, AutoCloseable
     private final DataChannel channel;
     private final boolean sender;
     private final long expected;
+    // Written by the worker (receiver) or callback (sender), read under this monitor.
+    private long creditLimit;
     private long offered;
     private long transferred;
     private final ArrayDeque<byte[]> inbox = new ArrayDeque<>(MAX_QUEUED_FRAMES);
@@ -79,6 +83,9 @@ public final class P2pDataChannel implements DataChannel.Observer, AutoCloseable
             for (int i = 0; i < MAX_QUEUED_FRAMES && transferred < expected; i++) {
                 checkHealthy();
                 int n = (int) Math.min(FRAME_BYTES, expected - transferred);
+                synchronized (this) {
+                    if (transferred + n > creditLimit) break;
+                }
                 if (channel.bufferedAmount() > MAX_QUEUED_BYTES - n) break;
 
                 byte[] frame = new byte[n];
@@ -110,6 +117,7 @@ public final class P2pDataChannel implements DataChannel.Observer, AutoCloseable
      */
     public boolean receiveAvailable(CiphertextSink sink) throws IOException {
         if (sender) throw new IllegalStateException("Send-only channel");
+        grantCredit();
         for (int i = 0; i < MAX_QUEUED_FRAMES; i++) {
             byte[] frame;
             synchronized (this) {
@@ -127,6 +135,7 @@ public final class P2pDataChannel implements DataChannel.Observer, AutoCloseable
         }
         checkHealthy();
         if (transferred == expected) return true;
+        grantCredit();
         DataChannel.State state = channel.state();
         synchronized (this) {
             // Frames queued before a closing notification are still usable.
@@ -136,6 +145,24 @@ public final class P2pDataChannel implements DataChannel.Observer, AutoCloseable
         }
         return false;
     }
+
+    /** Grant only bytes we can hold while the worker is off the callback thread. */
+    private void grantCredit() throws IOException {
+        if (channel.state() != DataChannel.State.OPEN) return;
+        long next = Math.min(expected, transferred + MAX_QUEUED_BYTES);
+        synchronized (this) {
+            checkHealthy();
+            if (next == creditLimit) return;
+            creditLimit = next;
+        }
+        byte[] bytes = ByteBuffer.allocate(CREDIT_BYTES).putLong(next).array();
+        if (!channel.send(new DataChannel.Buffer(ByteBuffer.wrap(bytes), true))) {
+            throw failure("Could not send P2P receive credit");
+        }
+    }
+
+    /** Monotonic ciphertext progress. Single worker only. */
+    long transferredBytes() { return transferred; }
 
     /** Wait for observer activity without a busy loop. Single worker only. */
     public synchronized void awaitProgress(long timeoutMillis) throws IOException, InterruptedException {
@@ -152,8 +179,24 @@ public final class P2pDataChannel implements DataChannel.Observer, AutoCloseable
     @Override public synchronized void onMessage(DataChannel.Buffer buffer) {
         if (closed || failed) return;
         int n = buffer.data.remaining();
-        if (sender || !buffer.binary || n == 0 || n > FRAME_BYTES || n > expected - offered
-                || inbox.size() >= MAX_QUEUED_FRAMES) {
+        if (sender) {
+            if (!buffer.binary || n != CREDIT_BYTES) {
+                fail();
+                return;
+            }
+            long next = buffer.data.duplicate().getLong();
+            // The ordered reliable channel must not replay or reduce a credit.
+            if (next <= creditLimit || next > expected) {
+                fail();
+                return;
+            }
+            creditLimit = next;
+            wake();
+            return;
+        }
+        // Canonical frame sizes make a byte grant an exact bound on queue entries.
+        if (!buffer.binary || n == 0 || n != Math.min(FRAME_BYTES, expected - offered)
+                || n > creditLimit - offered || inbox.size() >= MAX_QUEUED_FRAMES) {
             fail();
             return;
         }
@@ -169,6 +212,8 @@ public final class P2pDataChannel implements DataChannel.Observer, AutoCloseable
         fail();
         return new IOException(message);
     }
+
+    synchronized void abort() { fail(); }
 
     private synchronized void fail() {
         failed = true;

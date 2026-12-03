@@ -85,5 +85,37 @@ int main() {
     split.process(data.mono.data(), pieces.data(), 967);
     split.process(data.mono.data() + 967, pieces.data() + 1934, data.mono.size() - 967);
     check(pieces == data.stereo, "state and smoothing are invariant across callback boundaries");
+    neo::audio::CallBinauralRenderer playout;
+    std::vector<std::int16_t> fixture(960), pcm;
+    fixture[200] = fixture[201] = 16000;
+    pcm = fixture;
+    playout.render(0, 2, 48000, 480, pcm.data());
+    check(pcm == fixture, "ordinary stereo frame is bit-identical");
+    pcm.resize(480);
+    const auto monoOnly = pcm;
+    playout.render(1, 1, 48000, 480, pcm.data());
+    check(pcm == monoOnly, "mono fallback is bit-identical and does not overrun its buffer");
+    pcm = fixture;
+    playout.render(1, 2, 32000, 480, pcm.data());
+    check(pcm == fixture, "inconsistent frame length is bypassed");
+    for (int position : {-1, 1}) {
+        for (int block = 0; block < 20; ++block) {
+            pcm.assign(960, 0);
+            playout.render(position, 2, 48000, 480, pcm.data());
+        }
+        pcm = fixture;
+        playout.render(position, 2, 48000, 480, pcm.data());
+        const int nearEar = position < 0 ? 0 : 1;
+        check(pcm[200 + nearEar] == 16000 && pcm[201 - nearEar] == 0,
+              "call render puts the requested near-ear signal first");
+    }
+    pcm.assign(960, 0);
+    pcm[958] = pcm[959] = 16000;
+    playout.render(1, 2, 48000, 480, pcm.data());
+    playout.reset();
+    pcm.assign(960, 0);
+    playout.render(1, 2, 48000, 480, pcm.data());
+    check(std::all_of(pcm.begin(), pcm.end(), [](auto sample) { return sample == 0; }),
+          "new call cannot play samples from previous call history");
     return 0;
 }

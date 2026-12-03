@@ -1778,3 +1778,106 @@ fn spoilers_and_one_time_media() {
 
     let _ = std::fs::remove_file(&src);
 }
+
+#[test]
+fn neoremote_signal_reaches_only_target_own_device() {
+    let Some(e) = env() else { return };
+    let username = uname("remote_owner");
+    let (owner, _) = register(&e, &username);
+    let (stranger, _) = register(&e, &uname("remote_outsider"));
+    let target = Client::new();
+    let extra = Client::new();
+    for (device, name) in [(&target, "remote target"), (&extra, "remote bystander")] {
+        device.call(
+            "login",
+            json!({"server": e.server, "username": username, "password": "correct horse battery",
+                "device_name": name, "platform": "android"}),
+        );
+    }
+    owner.sync();
+    let saved = owner.call("open_saved", json!({}));
+    let cid = saved["id"].as_str().unwrap();
+    owner.sync();
+    target.sync();
+    extra.sync();
+    let device_id = |client: &Client| client.core.as_ref().unwrap().inner.me().unwrap().1;
+    let id = uuid::Uuid::new_v4().to_string();
+    let request = |target_id: String| json!({"conversation_id": cid, "signal": {
+        "op": "offer", "id": id, "target_device_id": target_id,
+        "sdp": "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+    }});
+    assert!(owner.try_call("remote_signal", request(device_id(&owner))).is_err());
+    assert!(owner.try_call("remote_signal", request(device_id(&stranger))).is_err());
+    owner.call("remote_signal", request(device_id(&target)));
+    owner.sync();
+    target.sync();
+    extra.sync();
+    let count = |client: &Client| client.events.lock().unwrap().iter()
+        .filter(|ev| ev["type"] == "remote_signal" && ev["signal"]["id"] == id).count();
+    assert_eq!(count(&target), 1);
+    assert_eq!(count(&extra), 0);
+    assert_eq!(count(&owner), 0);
+    assert!(target.messages(cid).is_empty());
+    assert!(extra.messages(cid).is_empty());
+    assert!(owner.messages(cid).is_empty());
+    // Re-fetching and processing duplicate sync pages does not re-open the local prompt.
+    target.core.as_ref().unwrap().inner.db().conn.execute("DELETE FROM kv WHERE k='cursor'", []).unwrap();
+    target.sync();
+    assert_eq!(count(&target), 1);
+}
+
+#[test]
+fn p2p_signal_and_stage_require_the_exact_accepting_device() {
+    let Some(e) = env() else { return };
+    let (a, _) = register(&e, &uname("p2p_a"));
+    let bname = uname("p2p_b");
+    let (b, _) = register(&e, &bname);
+    let b2 = Client::new();
+    b2.call("login", json!({"server":e.server,"username":bname,"password":"correct horse battery",
+        "device_name":"second","platform":"android"}));
+    a.call("resolve_contact", json!({"username":bname}));
+    let cid = a.call("open_direct", json!({"user_id":uid(&b)}))["id"].as_str().unwrap().to_string();
+    a.sync(); b.sync(); b2.sync();
+    let dev = b.core.as_ref().unwrap().inner.me().unwrap().1;
+    let devices = a.call("p2p_devices", json!({"conversation_id":cid}));
+    assert!(devices.as_array().unwrap().iter().any(|d| d["device_id"] == dev));
+    let input = a.dir.join("p2p-fixture.bin");
+    let plaintext = (0..210_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    std::fs::write(&input, &plaintext).unwrap();
+    let prepare = a.call("p2p_prepare", json!({"conversation_id":cid,"device_id":dev,"path":input,"name":"fixture.bin"}));
+    let id = prepare["id"].as_str().unwrap();
+    assert!(prepare.get("ciphertext_path").is_none());
+    let signal = |c: &Client, op: &str| c.events.lock().unwrap().iter()
+        .find(|ev| ev["type"] == "p2p_signal" && ev["id"] == id && ev["op"] == op).cloned();
+    let sdp = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+    a.call("p2p_offer", json!({"id":id,"sdp":sdp}));
+    a.sync(); b.sync(); b2.sync();
+    let offer = signal(&b, "offer").expect("encrypted offer reaches target");
+    assert_eq!(offer["name"], "fixture.bin");
+    assert!(offer.get("file").is_none() && offer.get("key").is_none());
+    assert!(signal(&b2, "offer").is_none());
+    assert!(b2.try_call("p2p_accept", json!({"id":id})).is_err());
+    assert!(b.try_call("p2p_answer", json!({"id":id,"sdp":sdp})).is_err());
+    assert!(signal(&a, "answer").is_none());
+    let receive = b.call("p2p_accept", json!({"id":id}));
+    b.call("p2p_answer", json!({"id":id,"sdp":sdp}));
+    b.sync(); a.sync();
+    let send = signal(&a, "answer").expect("encrypted acceptance reaches sender");
+    let source = send["ciphertext_path"].as_str().unwrap();
+    let destination = receive["ciphertext_path"].as_str().unwrap();
+    // Bypass only SCTP here: Java channel framing has its own test;
+    // authorization, Signal envelopes, and file authentication are real.
+    assert_ne!(std::fs::read(source).unwrap(), plaintext);
+    std::fs::copy(source, destination).unwrap();
+    let file = b.call("p2p_finish", json!({"id":id}));
+    let verified = file["path"].as_str().unwrap();
+    assert_eq!(std::fs::read(verified).unwrap(), plaintext);
+    b.sync(); a.sync();
+    assert!(signal(&a, "verified").is_some());
+    b.call("p2p_close", json!({"id":id}));
+    a.call("p2p_close", json!({"id":id}));
+    assert!(!std::path::Path::new(source).exists());
+    assert!(!std::path::Path::new(destination).exists());
+    assert!(!std::path::Path::new(verified).exists());
+    assert!(a.messages(&cid).is_empty() && b.messages(&cid).is_empty() && b2.messages(&cid).is_empty());
+}

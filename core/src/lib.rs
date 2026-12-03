@@ -15,6 +15,7 @@ mod engine;
 mod error;
 mod files;
 pub mod p2p_files;
+mod p2p_sessions;
 mod groups;
 mod markdown;
 mod math;
@@ -37,6 +38,7 @@ mod whatsnew;
 
 pub mod ffi;
 pub mod remote_session;
+mod remote_signal;
 #[cfg(target_os = "android")]
 mod jni_bridge;
 

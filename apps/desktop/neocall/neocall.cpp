@@ -1,6 +1,7 @@
 // neocall: libwebrtc wrapper for desktop calls (see neocall.h).
 #define NEOCALL_BUILD
 #include "neocall.h"
+#include "binaural_mixer.h"
 
 #include <atomic>
 #include <cstring>
@@ -81,6 +82,7 @@ std::string esc(const std::string &s) {
 struct Engine {
     std::unique_ptr<webrtc::Thread> network, worker, signaling;
     webrtc::scoped_refptr<webrtc::AudioDeviceModule> adm;
+    webrtc::scoped_refptr<neo::audio::BinauralMixer> mixer;
     webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory;
 
     Engine() {
@@ -114,12 +116,14 @@ struct Engine {
         deps.signaling_thread = signaling.get();
         deps.env = env;
         deps.adm = adm;
+        mixer = webrtc::make_ref_counted<neo::audio::BinauralMixer>();
+        deps.audio_mixer = mixer;
         deps.audio_encoder_factory = webrtc::CreateBuiltinAudioEncoderFactory();
         deps.audio_decoder_factory = webrtc::CreateBuiltinAudioDecoderFactory();
         // Analog gain control drives the Windows mic volume. After about two
         // seconds it decides the level is wrong and turns the mic down to silence.
         webrtc::AudioProcessing::Config apm;
-        apm.pipeline.multi_channel_render = false;
+        apm.pipeline.multi_channel_render = true; // mono by default; preserve both ear signals when requested
         apm.pipeline.multi_channel_capture = false;
         apm.high_pass_filter.enabled = true;
         apm.echo_canceller.enabled = true;
@@ -164,7 +168,7 @@ struct Engine {
     // The Windows default (console) device is what the volume mixer plays. The
     // communications default is often a leftover headset, so the mic works and
     // the other person is silent.
-    void useDevices(const std::string &input, const std::string &output) {
+    bool useDevices(const std::string &input, const std::string &output, int spatialPosition) {
         // The factory initializes the audio device module with each peer connection
         // and terminates it when that one is destroyed. Between calls it is shut:
         // it lists no devices and ignores the choice, so the second call of a
@@ -173,10 +177,9 @@ struct Engine {
             if (adm && !adm->Initialized()) adm->Init();
         });
         int in = findDevice(true, input), out = findDevice(false, output);
-        worker->BlockingCall([&] {
-            if (!adm) return;
-            // A previous call can leave playout initialized in stereo. Voice is
-            // mono; the stereo session plays a burst of noise and then stops.
+        return worker->BlockingCall([&] {
+            mixer->configureNextCall(0);
+            if (!adm) return false;
             if (adm->Playing()) adm->StopPlayout();
             if (adm->Recording()) adm->StopRecording();
             adm->EnableBuiltInAEC(false);
@@ -189,6 +192,15 @@ struct Engine {
             bool muted = false;
             if (adm->SpeakerMute(&muted) == 0 && muted)
                 adm->SetSpeakerMute(false);
+            // Old endpoints were noisy when stereo was enabled for every call.
+            // Keep the proven path by default; inspect actual callback format too.
+            bool stereoAvailable = false;
+            const bool stereo = spatialPosition != 0
+                && adm->StereoPlayoutIsAvailable(&stereoAvailable) == 0 && stereoAvailable
+                && adm->SetStereoPlayout(true) == 0;
+            if (stereo)
+                mixer->configureNextCall(spatialPosition);
+            return stereo;
         });
     }
 };
@@ -520,9 +532,16 @@ NEOCALL_API char *neocall_devices(void) {
 NEOCALL_API void neocall_free(char *s) { free(s); }
 
 NEOCALL_API neocall *neocall_create(const neocall_config *cfg, neocall_event_fn on_event, neocall_frame_fn on_frame, void *ctx) {
+    return neocall_create_with_spatial_voice(cfg, 0, on_event, on_frame, ctx);
+}
+
+NEOCALL_API neocall *neocall_create_with_spatial_voice(const neocall_config *cfg, int position,
+                                                     neocall_event_fn on_event, neocall_frame_fn on_frame, void *ctx) {
     Engine &e = Engine::get();
     if (!e.factory || !cfg) return nullptr;
-    e.useDevices(cfg->input ? cfg->input : "", cfg->output ? cfg->output : "");
+    const bool stereo = e.useDevices(cfg->input ? cfg->input : "", cfg->output ? cfg->output : "", position);
+    if (position && !stereo && on_event)
+        on_event(ctx, R"({"type":"spatial_voice_unavailable"})");
     webrtc::PeerConnectionInterface::RTCConfiguration rc;
     rc.sdp_semantics = webrtc::SdpSemantics::kUnifiedPlan;
     rc.bundle_policy = webrtc::PeerConnectionInterface::kBundlePolicyMaxBundle;

@@ -4,7 +4,9 @@
 //! its UUID, must travel in authenticated E2EE control messages, not on the data
 //! channel. This module does not authenticate peers or establish their connection.
 
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -218,32 +220,163 @@ impl<W: Read + Write + Seek> Receiver<W> {
         }
         self.staging.flush()?;
         self.staging.seek(SeekFrom::Start(0))?;
-        let mut written = 0u64;
-        files::decrypt_chunks(
+        decrypt_exact(
+            &self.offer,
             self.staging.take(self.offer.ciphertext_size),
-            &self.offer.key[..],
-            &self.offer.nonce,
-            |chunk| {
-                written += chunk.len() as u64;
-                if written > self.offer.plaintext_size {
-                    return Err(corrupt());
-                }
-                plaintext_staging.write_all(chunk)?;
-                Ok(())
-            },
-        )?;
-        if written != self.offer.plaintext_size {
+            &mut plaintext_staging,
+        )
+    }
+}
+
+fn decrypt_exact(
+    offer: &FileOffer,
+    ciphertext: impl Read,
+    mut plaintext_staging: impl Write,
+) -> Result<()> {
+    let mut written = 0u64;
+    files::decrypt_chunks(ciphertext, &offer.key[..], &offer.nonce, |chunk| {
+        written += chunk.len() as u64;
+        if written > offer.plaintext_size {
             return Err(corrupt());
         }
-        plaintext_staging.flush()?;
+        plaintext_staging.write_all(chunk)?;
         Ok(())
+    })?;
+    if written != offer.plaintext_size {
+        return Err(corrupt());
     }
+    plaintext_staging.flush()?;
+    Ok(())
+}
+
+/// A uniquely named app-private temporary file. Maintain one owner until the
+/// platform has closed its bounded stream; dropping the owner cancels the data.
+pub struct StagedFile {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl StagedFile {
+    /// Caller supplies the core's private, sweep-on-start temporary directory.
+    /// No component of the pathname can come from the peer or document picker.
+    pub fn new(private_dir: &Path) -> Result<Self> {
+        let path = private_dir.join(format!("p2p-{}.stage", Uuid::new_v4()));
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+        })
+    }
+
+    /// The caller can expose this to a local platform streaming worker, never
+    /// to the network. The owner must outlive the stream.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn file(&mut self) -> &mut File {
+        self.file.as_mut().expect("stage open until dropped")
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        // Windows cannot reliably remove a file while its handle is still open.
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Stage the ciphertext for a private worker, without copying a whole document
+/// or any key across the app boundary. The caller retains the offer in Rust.
+pub fn prepare_staged(
+    private_dir: &Path,
+    plaintext: impl Read,
+    size: u64,
+) -> Result<(FileOffer, StagedFile)> {
+    ciphertext_size(size)?;
+    let mut staging = StagedFile::new(private_dir)?;
+    let offer = prepare(plaintext, size, staging.file())?;
+    Ok((offer, staging))
+}
+
+struct HashReader<'a, R> {
+    source: R,
+    digest: &'a mut Sha256,
+}
+
+impl<R: Read> Read for HashReader<'_, R> {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        let n = self.source.read(data)?;
+        self.digest.update(&data[..n]);
+        Ok(n)
+    }
+}
+
+/// Authenticate the exact bytes that are decrypted from an accepted transfer.
+/// The bounded platform writer must already have flushed/closed its stream.
+/// Neither staging file is published on error, and both are deleted on drop.
+pub fn finish_staged(
+    private_dir: &Path,
+    offer: FileOffer,
+    mut ciphertext: StagedFile,
+) -> Result<StagedFile> {
+    if ciphertext.file().metadata()?.len() != offer.ciphertext_size {
+        return Err(corrupt());
+    }
+    ciphertext.file().seek(SeekFrom::Start(0))?;
+    let mut plaintext = StagedFile::new(private_dir)?;
+    let mut digest = Sha256::new();
+    decrypt_exact(
+        &offer,
+        HashReader {
+            source: ciphertext.file().take(offer.ciphertext_size),
+            digest: &mut digest,
+        },
+        plaintext.file(),
+    )?;
+    if <[u8; 32]>::from(digest.finalize()) != offer.digest {
+        return Err(corrupt());
+    }
+    Ok(plaintext)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn p2p_private_staging_roundtrip_and_cleanup() {
+        let dir = std::env::temp_dir().join(format!("neo-p2p-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let data = vec![231; files::CHUNK + 1];
+        let (offer, outgoing) = prepare_staged(&dir, &data[..], data.len() as u64).unwrap();
+        let mut received = StagedFile::new(&dir).unwrap();
+        io::copy(&mut File::open(outgoing.path()).unwrap(), received.file()).unwrap();
+        let received_path = received.path().to_owned();
+        let output = finish_staged(&dir, offer, received).unwrap();
+        assert_eq!(std::fs::read(output.path()).unwrap(), data);
+        assert!(!received_path.exists());
+        drop((output, outgoing));
+
+        let (offer, outgoing) = prepare_staged(&dir, &data[..], data.len() as u64).unwrap();
+        let mut received = StagedFile::new(&dir).unwrap();
+        let mut bytes = std::fs::read(outgoing.path()).unwrap();
+        bytes[0] ^= 0x80;
+        received.file().write_all(&bytes).unwrap();
+        assert!(finish_staged(&dir, offer, received).is_err());
+        drop(outgoing);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn p2p_roundtrip_boundaries() {

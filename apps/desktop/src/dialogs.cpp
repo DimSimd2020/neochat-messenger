@@ -844,7 +844,30 @@ void callSettings(const DialogHost &h)
         sheet->body()->addWidget(b);
         buttons << b;
     }
-    sheet->body()->addWidget(mutedText(QStringLiteral("Выбор применяется к следующему звонку. «Как в системе» следует за устройством, выбранным в Windows.")));
+    const QString spatialTitle = QStringLiteral("3D-Voice (экспериментально)");
+    sheet->body()->addWidget(new ui::Label(spatialTitle, 15, QFont::DemiBold));
+    auto spatialLabel = [](int position) {
+        if (position < 0)
+            return QStringLiteral("Собеседник слева");
+        if (position > 0)
+            return QStringLiteral("Собеседник справа");
+        return QStringLiteral("Обычный звук");
+    };
+    auto *spatial = new ui::Button(spatialLabel(QSettings().value("calls/spatialVoice", 0).toInt()), ui::Button::Secondary);
+    spatial->setAccessibleDescription(spatialTitle);
+    sheet->body()->addWidget(spatial);
+    QObject::connect(spatial, &QAbstractButton::clicked, sheet, [=] {
+        auto *menu = new PopupMenu(spatial);
+        const int cur = QSettings().value("calls/spatialVoice", 0).toInt();
+        for (int position : {0, -1, 1}) {
+            menu->addChoice(spatialLabel(position), cur == position, sheet, [=] {
+                QSettings().setValue("calls/spatialVoice", position);
+                spatial->setText(spatialLabel(position));
+            });
+        }
+        menu->popup(spatial->mapToGlobal(QPoint(0, spatial->height())));
+    });
+    sheet->body()->addWidget(mutedText(QStringLiteral("3D-Voice рассчитан на стереонаушники. Выбор применяется к следующему звонку. «Как в системе» следует за устройством, выбранным в Windows.")));
     CallController::instance()->devices(sheet, [=](const QJsonObject &all) {
         for (int i = 0; i < 3; ++i) {
             const Choice ch = choices[i];

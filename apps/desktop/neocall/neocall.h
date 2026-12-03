@@ -45,6 +45,9 @@ typedef struct neocall_config {
 } neocall_config;
 
 NEOCALL_API neocall *neocall_create(const neocall_config *cfg, neocall_event_fn on_event, neocall_frame_fn on_frame, void *ctx);
+// Desktop opt-in for the next call: -1 left, 0 ordinary, +1 right (stereo headphones).
+NEOCALL_API neocall *neocall_create_with_spatial_voice(const neocall_config *cfg, int position,
+                                                     neocall_event_fn on_event, neocall_frame_fn on_frame, void *ctx);
 // Caller: creates the offer; the result arrives as "local_sdp".
 NEOCALL_API void neocall_offer(neocall *c);
 // Callee: applies the peer's offer and creates the answer ("local_sdp").

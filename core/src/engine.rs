@@ -54,6 +54,7 @@ pub struct Inner {
     pub typing_sent: Mutex<HashMap<String, i64>>,
     pub tz_offset: AtomicI32,
     pub cur_call: Mutex<Option<crate::calls::Call>>,
+    pub(crate) p2p: Mutex<Option<crate::p2p_sessions::Transfer>>,
     pub ice_cache: Mutex<Option<(Value, i64)>>,
 }
 
@@ -94,6 +95,7 @@ impl Core {
             tz_offset: AtomicI32::new(config["tz_offset"].as_i64().unwrap_or(0) as i32),
             cur_call: Mutex::new(None),
             ice_cache: Mutex::new(None),
+            p2p: Mutex::new(None),
         });
         let w = inner.clone();
         let worker = std::thread::Builder::new().name("neocore-worker".into()).spawn(move || {
@@ -415,6 +417,16 @@ impl Inner {
             "lock_status" => self.lock_status(),
             "my_qr" => self.my_qr(),
             "add_contact_qr" => self.add_contact_qr(p),
+            "p2p_devices" => self.p2p_devices(p),
+            "p2p_prepare" => self.p2p_prepare(p),
+            "p2p_offer" => self.p2p_send_sdp(p, false),
+            "p2p_accept" => self.p2p_accept(p),
+            "p2p_answer" => self.p2p_send_sdp(p, true),
+            "p2p_finish" => self.p2p_finish(p),
+            "p2p_cancel" => self.p2p_close(p, true),
+            "p2p_close" => self.p2p_close(p, false),
+            "remote_ice" => self.ice_servers(),
+            "remote_signal" => self.queue_remote_signal(p),
             "call_start" => self.call_start(p),
             "call_offer" => self.call_offer(p),
             "call_accept" => self.call_accept(p),
@@ -776,6 +788,7 @@ impl Inner {
     }
 
     fn logout(&self) -> Result<Value> {
+        self.p2p.lock().unwrap_or_else(|e| e.into_inner()).take();
         let _ = self.authed("DELETE", "/v1/sessions/current", None);
         let db = self.db();
         kv_del(&db.conn, "access_token")?;
