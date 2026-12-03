@@ -45,6 +45,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.inputmethod.InputMethodManager
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import androidx.recyclerview.widget.DiffUtil
@@ -454,6 +455,7 @@ class ChatScreen(
     }
     private var sendShown = 0f
     private val sendSpring = Spring(0.38f, 0.62f, 0.001f) { sendShown = it; applySend() }
+    private val checklistPending = mutableSetOf<String>()
     private var blocked = false
     private val gone = ctx.label("", 14f, 400, Theme.Role.MUTED)
     private var shown = false
@@ -1291,6 +1293,7 @@ class ChatScreen(
         private val circle = CircleView(ctx)
         private val transBtn = ctx.label("Расшифровать", 13.5f, 600)
         private val transText = ctx.label("", 14.5f)
+        private val checklist = LinearLayout(ctx)
         private val poll = LinearLayout(ctx)
         private val pollQuestion = ctx.label("", 16f, 700)
         private val pollInfo = ctx.label("", 12.5f)
@@ -1471,6 +1474,8 @@ class ChatScreen(
             pollQuestion.maxWidth = maxText
             bubble.addView(emojiRow, LayoutParams(WRAP, WRAP))
             bubble.addView(text, LayoutParams(WRAP, WRAP))
+            checklist.orientation = VERTICAL
+            bubble.addView(checklist, LayoutParams(WRAP, WRAP))
             bubble.addView(reactRow, LayoutParams(WRAP, WRAP).apply { topMargin = dp(6) })
             meta.gravity = Gravity.CENTER_VERTICAL or Gravity.END
             meta.addView(time)
@@ -1671,7 +1676,10 @@ class ChatScreen(
                 undecryptable -> "Сообщение не удалось расшифровать"
                 else -> m.str("text")
             }
-            text.visibility = if (body.isEmpty() || kind == "poll") GONE else VISIBLE
+            val widget = m.optJSONObject("widget")?.takeIf { kind == "text" && it.str("kind") == "checklist" &&
+                (it.optJSONArray("items")?.length() ?: 0) in 1..12 }
+            bindChecklist(widget, fg, muted)
+            text.visibility = if (body.isEmpty() || kind == "poll" || widget != null) GONE else VISIBLE
             // Hidden runs of text keep their ink for as long as this chat is open.
             val ink = if (!undecryptable && hasHiddenText(m)) inks.getOrPut(m.str("id")) { SpoilerInk() } else null
             if (ink != null) {
@@ -1844,6 +1852,51 @@ class ChatScreen(
                     pop(0.3f, 0.42f, 0.45f)
                 }
             })
+        }
+
+        private fun bindChecklist(widget: JSONObject?, fg: Int, muted: Int) {
+            checklist.removeAllViews()
+            checklist.visibility = if (widget == null) GONE else VISIBLE
+            val items = widget?.optJSONArray("items")?.objects() ?: return
+            val id = m.str("id")
+            val authorCanEdit = m.optBoolean("outgoing") && !blocked &&
+                m.str("status") !in listOf("queued", "sending", "failed")
+            val interactive = authorCanEdit && id !in checklistPending
+            val checkboxColor = if (m.optBoolean("outgoing")) Theme.p.onAccent else Theme.p.accent
+            val completed = items.count { it.optBoolean("checked") }
+            checklist.addView(ctx.label("Чек-лист · $completed из " + items.size, 12.5f, 600).apply {
+                setTextColor(muted)
+            }, LayoutParams(WRAP, WRAP))
+            for ((i, item) in items.withIndex()) {
+                val checked = item.optBoolean("checked")
+                val box = CheckBox(ctx).apply {
+                    text = item.str("text")
+                    textSize = 15f
+                    maxWidth = this@BubbleRow.text.maxWidth
+                    setTextColor(fg)
+                    buttonTintList = android.content.res.ColorStateList.valueOf(checkboxColor)
+                    minHeight = dp(48)
+                    isChecked = checked
+                    isClickable = interactive
+                    isFocusable = interactive
+                    if (interactive) setOnClickListener {
+                        val target = isChecked
+                        isChecked = checked
+                        if (!checklistPending.add(id)) return@setOnClickListener
+                        bindChecklist(widget, fg, muted)
+                        val p = JSONObject().put("message_id", id).put("index", i).put("checked", target)
+                        CoreClient.call("set_checklist_item", p) { result, e ->
+                            checklistPending.remove(id)
+                            if (e != null) act.toast(e.message)
+                            if (m.str("id") != id) return@call
+                            val fresh = (result as? JSONObject)?.optJSONObject("widget") ?: m.optJSONObject("widget")
+                            bindChecklist(fresh, fg, muted)
+                        }
+                    }
+                    setOnLongClickListener { menu(m, bubble); true }
+                }
+                checklist.addView(box, LayoutParams(WRAP, WRAP))
+            }
         }
 
         private fun bindPoll(m: JSONObject, fg: Int, muted: Int) {
@@ -2536,6 +2589,7 @@ class ChatScreen(
             edit.clearFocus()
             hideKeyboard()
             val pm = PopupMenu(act, attach).add("Фото") { pickPhotos() }.add("Видео") { pickVideos() }.add("Камера") { takePhoto() }.add("Файл") { pickFile() }
+            if (!blocked) pm.add("Чек-лист") { Dialogs.newChecklist(act, conversationId) }
             if (conv.optBoolean("can_polls") && conv.str("kind") != "direct") pm.add("Опрос") { Dialogs.newPoll(act, conversationId) }
             pm.show(above = true)
         }

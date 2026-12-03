@@ -782,6 +782,22 @@ impl Inner {
         self.message_json(id)
     }
 
+    /// Keep checklist state in the original text so old clients see the same edit.
+    pub fn set_checklist_item(&self, p: &Value) -> Result<Value> {
+        let id = s(p, "message_id")?;
+        let index = p["index"].as_u64().and_then(|n| usize::try_from(n).ok());
+        let checked = p["checked"].as_bool();
+        let body: Option<String> = self.db().conn.query_row(
+            "SELECT body FROM messages WHERE id=?1 AND kind='text' AND outgoing=1",
+            [id], |r| r.get(0),
+        ).optional()?;
+        let text = match (body, index, checked) {
+            (Some(body), Some(index), Some(checked)) => crate::checklists::set_item(&body, index, checked),
+            _ => None,
+        }.ok_or_else(|| Error::Invalid("Пункт вашего чек-листа не найден".into()))?;
+        self.edit_message(&json!({"message_id": id, "text": text}))
+    }
+
     /// An "edit" control: only the original sender changes a message. Returns whether anything changed.
     pub fn apply_edit(conn: &rusqlite::Connection, conv: &str, sender: &str, g: &Value, at: i64) -> Result<bool> {
         let id = g["id"].as_str().unwrap_or_default();

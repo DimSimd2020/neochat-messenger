@@ -145,6 +145,7 @@ impl Inner {
                 "sender_tag": if channel.is_some() { json!("") } else { tags.get(&r.sender).cloned().unwrap_or(json!("")) },
                 "channel": channel.is_some(),
                 "spans": if r.kind == "text" || r.kind == "file" { json!(crate::markdown::spans(&r.body)) } else { json!([]) },
+                "widget": if r.kind == "text" { crate::checklists::widget(&r.body) } else { None },
                 "emoji_only": if r.kind == "text" { crate::social::emoji_count(&r.body).filter(|n| *n <= 3).unwrap_or(0) } else { 0 },
                 "reactions": reactions.next().unwrap_or(json!([])),
                 "outgoing": r.outgoing,

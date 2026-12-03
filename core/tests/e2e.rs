@@ -415,6 +415,34 @@ fn group_membership_and_files() {
 }
 
 #[test]
+fn checklist_widget_roundtrip() {
+    let Some(e) = env() else { return };
+    let (alice, _) = register(&e, &uname("alice"));
+    let bname = uname("bob");
+    let (bob, _) = register(&e, &bname);
+    let b = alice.call("resolve_contact", json!({"username": bname}));
+    let cid = alice.call("open_direct", json!({"user_id": b["user_id"]}))["id"].as_str().unwrap().to_string();
+    let body = "- [ ] Купить молоко\n- [ ] Хлеб";
+    let sent = alice.call("send_text", json!({"conversation_id": cid, "text": body}));
+    let id = sent["id"].as_str().unwrap();
+    alice.sync();
+    bob.sync();
+    let seen = bob.messages(&cid).into_iter().find(|m| m["id"] == id).unwrap();
+    assert_eq!(seen["text"], body);
+    assert_eq!(seen["widget"]["items"][1]["checked"], false);
+    assert!(bob.try_call("set_checklist_item", json!({"message_id": id, "index": 1, "checked": true})).is_err());
+    assert!(alice.try_call("set_checklist_item", json!({"message_id": id, "index": 2, "checked": true})).is_err());
+    let changed = alice.call("set_checklist_item", json!({"message_id": id, "index": 1, "checked": true}));
+    assert_eq!(changed["widget"]["items"][1]["checked"], true);
+    alice.sync();
+    bob.sync();
+    let seen = bob.messages(&cid).into_iter().find(|m| m["id"] == id).unwrap();
+    assert_eq!(seen["text"], "- [ ] Купить молоко\n- [x] Хлеб");
+    assert_eq!(seen["widget"]["items"][0]["checked"], false);
+    assert_eq!(seen["widget"]["items"][1]["checked"], true);
+}
+
+#[test]
 fn edit_message_roundtrip() {
     let Some(e) = env() else { return };
     let (alice, _) = register(&e, &uname("alice"));

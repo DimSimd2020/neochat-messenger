@@ -45,6 +45,7 @@
 - [Оформление текста и прощание сообщения (0.7.3.1)](35-text-formatting-and-farewell.md)
 - [Android 0.7.5.2: обновление через файловый менеджер](36-android-updates-v0.7.5.2.md)
 - [NeoChat Android 0.7.5.4 — кастомизация переходов](37-android-chat-transitions.md)
+- [Чек-листы в сообщениях](38-message-checklists.md)
 
 ## Правило изменений
 

@@ -752,6 +752,48 @@ object Dialogs {
         s.show()
     }
 
+    // A native checklist stays an ordinary encrypted text on older clients.
+    fun newChecklist(act: MainActivity, cid: String) {
+        val s = Sheet(act, "Новый чек-лист")
+        val ctx = s.ctx
+        val list = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        s.add(list, 4)
+        val fields = ArrayList<FloatingField>()
+        val more = PillButton(ctx, "Добавить пункт", primary = false)
+        val send = PillButton(ctx, "Отправить чек-лист")
+        fun addItem() {
+            if (fields.size >= 12) return
+            val f = FloatingField(ctx, "Пункт " + (fields.size + 1))
+            list.addView(f, lp().apply { topMargin = ctx.dp(if (fields.isEmpty()) 0 else 8) })
+            fields += f
+            more.visibility = if (fields.size < 12) View.VISIBLE else View.GONE
+        }
+        addItem()
+        addItem()
+        s.add(more, 10)
+        s.add(send, 10)
+        more.setOnClickListener {
+            addItem()
+            fields.last().edit.requestFocus()
+        }
+        send.setOnClickListener {
+            val items = fields.map { it.text.trim() }.filter { it.isNotEmpty() }
+            if (items.isEmpty()) return@setOnClickListener act.toast("Добавьте хотя бы один пункт")
+            if (items.any { it.toByteArray(Charsets.UTF_8).size > 160 || it.any(Char::isISOControl) }) {
+                return@setOnClickListener act.toast("Пункт должен быть одной строкой до 160 байт")
+            }
+            if (items.any { "||" in it }) return@setOnClickListener act.toast("Спойлеры в пунктах не поддерживаются")
+            send.isEnabled = false
+            val p = JSONObject().put("conversation_id", cid).put("text", items.joinToString("\n") { "- [ ] $it" })
+            CoreClient.call("send_text", p) { _, e ->
+                send.isEnabled = true
+                if (e != null) return@call act.toast(e.message)
+                s.dismiss()
+            }
+        }
+        s.show()
+    }
+
     // ---- polls ----
 
     fun newPoll(act: MainActivity, cid: String) {

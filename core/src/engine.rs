@@ -382,6 +382,7 @@ impl Inner {
             "delete_local_message" => self.delete_local_message(p),
             "delete_everywhere" => self.delete_everywhere(p),
             "edit_message" => self.edit_message(p),
+            "set_checklist_item" => self.set_checklist_item(p),
             "forward_message" => self.forward_message(p),
             "download_file" => self.download_file(p),
             "media_viewed" => self.media_viewed(p),

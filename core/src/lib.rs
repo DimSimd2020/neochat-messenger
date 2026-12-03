@@ -9,6 +9,7 @@ mod accounts;
 mod avatar;
 mod backup;
 mod calls;
+mod checklists;
 mod conv;
 mod engine;
 mod error;
