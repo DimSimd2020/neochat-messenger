@@ -34,6 +34,7 @@ mod views;
 mod whatsnew;
 
 pub mod ffi;
+pub mod remote_session;
 #[cfg(target_os = "android")]
 mod jni_bridge;
 
