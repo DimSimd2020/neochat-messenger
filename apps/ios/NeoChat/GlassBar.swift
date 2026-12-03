@@ -37,6 +37,10 @@ final class GlassPill: UIView {
             content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -trailing),
             heightAnchor.constraint(equalToConstant: 40),
         ])
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(refresh),
+            name: UIAccessibility.reduceTransparencyStatusDidChangeNotification, object: nil
+        )
         refresh()
     }
 
@@ -62,10 +66,32 @@ final class GlassPill: UIView {
     }
 
     /// Colors that depend on the interface style are resolved by hand: layers do not follow it by themselves.
-    private func refresh() {
+    @objc private func refresh() {
         let t = traitCollection
+        let tint = Theme.glass.resolvedColor(with: t)
+        if UIAccessibility.isReduceTransparencyEnabled {
+            blur.effect = nil
+            blur.contentView.backgroundColor = tint.withAlphaComponent(1)
+            layer.borderColor = Theme.rim.resolvedColor(with: t).cgColor
+            sheen.isHidden = true
+            return
+        }
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            let effect = UIGlassEffect(style: .regular)
+            effect.tintColor = tint.withAlphaComponent(0.18)
+            blur.effect = effect
+            blur.contentView.backgroundColor = .clear
+            // The system material already draws optical highlights and a rim.
+            layer.borderColor = UIColor.clear.cgColor
+            sheen.isHidden = true
+            return
+        }
+        #endif
+        blur.effect = UIBlurEffect(style: .systemUltraThinMaterial)
         layer.borderColor = Theme.rim.resolvedColor(with: t).cgColor
-        blur.contentView.backgroundColor = Theme.glass.resolvedColor(with: t).withAlphaComponent(0.3)
+        blur.contentView.backgroundColor = tint.withAlphaComponent(0.3)
+        sheen.isHidden = false
         let white = UIColor.white
         sheen.colors = [white.withAlphaComponent(t.userInterfaceStyle == .dark ? 0.16 : 0.5).cgColor, white.withAlphaComponent(0).cgColor]
     }
