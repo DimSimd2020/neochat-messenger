@@ -2,9 +2,10 @@
 //! maintenance and the WebSocket that only hints "sync now".
 
 use std::collections::BTreeMap;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::executor::block_on;
 use libsignal_protocol::{
@@ -28,6 +29,44 @@ const DECRYPT_RETRY_MAX: i64 = 72;
 /// The server keeps the event feed for 30 days; an older ciphertext is gone for good.
 const DECRYPT_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
 
+/// Connect and bound the otherwise blocking TLS/HTTP upgrade on a silent peer.
+fn open_event_socket(
+    req: tungstenite::handshake::client::Request,
+    timeout: Duration,
+) -> Result<tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>> {
+    let uri = req.uri();
+    let host = uri.host().ok_or_else(|| Error::Network("event socket without host".into()))?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+    let addresses = (host, port).to_socket_addrs()?;
+    let started = Instant::now();
+    let mut last_error = None;
+    for addr in addresses {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        let stream = match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(stream) => stream,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        // Keep tungstenite's normal TLS root verification. Do not follow a redirect
+        // with the device's bearer token.
+        return tungstenite::client_tls(req, stream)
+            .map(|(socket, _)| socket)
+            .map_err(|error| Error::Network(error.to_string()));
+    }
+    Err(Error::Network(last_error.map_or_else(
+        || "event socket has no reachable address".into(),
+        |error| error.to_string(),
+    )))
+}
+
 #[derive(Default)]
 struct CycleStats {
     new_messages: usize,
@@ -48,6 +87,9 @@ impl Inner {
                     self.ws_active.store(true, Ordering::SeqCst);
                     let me = self.clone();
                     ws = std::thread::Builder::new().name("neocore-ws".into()).spawn(move || me.ws_loop()).ok();
+                    if ws.is_none() {
+                        self.ws_active.store(false, Ordering::SeqCst);
+                    }
                 }
                 let _ = self.run_cycle();
                 self.spawn_history_upload();
@@ -743,24 +785,32 @@ impl Inner {
     fn ws_loop(self: Arc<Self>) {
         let mut backoff = 1u64;
         while !self.shutdown.load(Ordering::SeqCst) && self.ws_mode().is_some() && self.logged_in() {
-            match self.ws_session() {
+            let mode = self.ws_mode();
+            match self.ws_session(&mut backoff) {
                 Ok(()) => backoff = 1,
                 Err(_) => {
-                    let wait = backoff.min(60);
+                    let pause = Duration::from_secs(backoff) + Duration::from_millis(u64::from(rand::random::<u16>() % 500));
                     backoff = (backoff * 2).min(60);
-                    for _ in 0..wait {
-                        if self.shutdown.load(Ordering::SeqCst) || self.ws_mode().is_none() {
+                    let deadline = Instant::now() + pause;
+                    loop {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() || self.shutdown.load(Ordering::SeqCst) {
                             break;
                         }
-                        std::thread::sleep(Duration::from_secs(1));
+                        if self.ws_mode() != mode {
+                            backoff = 1;
+                            break;
+                        }
+                        std::thread::sleep(remaining.min(Duration::from_millis(250)));
                     }
                 }
             }
         }
         self.ws_active.store(false, Ordering::SeqCst);
+        self.wake();
     }
 
-    fn ws_session(&self) -> Result<()> {
+    fn ws_session(&self, backoff: &mut u64) -> Result<()> {
         use tungstenite::client::IntoClientRequest;
         let server = kv_get_str(&self.db().conn, "server")?.ok_or(Error::NotLoggedIn)?;
         let background = self.ws_mode() == Some(true);
@@ -771,14 +821,16 @@ impl Inner {
         if self.conn_state.load(Ordering::SeqCst) != STATE_ONLINE {
             self.set_conn(STATE_CONNECTING);
         }
-        let (mut sock, _) = tungstenite::connect(req).map_err(|e| Error::Network(e.to_string()))?;
+        let mut sock = open_event_socket(req, Duration::from_secs(5))?;
         match sock.get_mut() {
             tungstenite::stream::MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(Duration::from_secs(1)))?,
             tungstenite::stream::MaybeTlsStream::Rustls(s) => s.get_mut().set_read_timeout(Some(Duration::from_secs(1)))?,
             _ => {}
         }
         self.set_conn(STATE_ONLINE);
-        let mut last = std::time::Instant::now();
+        // Hints are not replayed. Catch up on anything missed while the socket was down.
+        self.wake();
+        let mut last = Instant::now();
         loop {
             // Coming to the foreground reconnects so the user shows online, and vice versa.
             if self.shutdown.load(Ordering::SeqCst) || self.ws_mode() != Some(background) {
@@ -787,14 +839,18 @@ impl Inner {
             }
             match sock.read() {
                 Ok(tungstenite::Message::Text(t)) => {
-                    last = std::time::Instant::now();
+                    *backoff = 1;
+                    last = Instant::now();
                     match serde_json::from_str::<Value>(&t) {
                         Ok(v) if v["type"] == "typing" || v["type"] == "presence" => self.on_live_hint(&v),
                         _ => self.wake(),
                     }
                 }
                 Ok(tungstenite::Message::Close(_)) => return Err(Error::Network("closed".into())),
-                Ok(_) => last = std::time::Instant::now(),
+                Ok(_) => {
+                    *backoff = 1;
+                    last = Instant::now();
+                }
                 Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
                     // Server pings every 30 s; silence for 75 s means a dead connection.
                     if last.elapsed() > Duration::from_secs(75) {
@@ -804,5 +860,47 @@ impl Inner {
                 Err(e) => return Err(Error::Network(e.to_string())),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod event_socket_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use tungstenite::client::IntoClientRequest;
+
+    #[test]
+    fn event_socket_connects_to_websocket_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            socket.send(tungstenite::Message::Text("sync".into())).unwrap();
+        });
+        let req = format!("ws://{addr}/v1/events").into_client_request().unwrap();
+        let mut socket = open_event_socket(req, Duration::from_secs(2)).unwrap();
+        assert_eq!(socket.read().unwrap().into_text().unwrap(), "sync");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn event_socket_times_out_on_a_stalled_upgrade() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = hold.recv_timeout(Duration::from_secs(5));
+        });
+        let req = format!("ws://{addr}/v1/events").into_client_request().unwrap();
+        let started = Instant::now();
+        let result = open_event_socket(req, Duration::from_millis(300));
+        let elapsed = started.elapsed();
+        let _ = release.send(());
+        server.join().unwrap();
+        assert!(matches!(result, Err(Error::Network(_))));
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
     }
 }
