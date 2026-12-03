@@ -924,6 +924,85 @@ final class ConversationInfoViewController: SheetViewController, PHPickerViewCon
     }
 }
 
+final class NewChecklistViewController: SheetViewController {
+    private let accountId: String
+    private let conversationId: String
+    private let replyId: String?
+    private let rows = UIStackView()
+    private let add = PillButton("Добавить пункт", primary: false)
+    private let send = PillButton("Отправить")
+    private let errorLabel = label("", 14, color: Theme.warning)
+    private var fields: [UITextField] = []
+    var done: (() -> Void)?
+
+    init(accountId: String, conversationId: String, replyId: String?) {
+        self.accountId = accountId
+        self.conversationId = conversationId
+        self.replyId = replyId
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "Чек-лист"
+        muted("До 12 пунктов. Отмечать их после отправки может автор.")
+        rows.axis = .vertical
+        rows.spacing = 8
+        [rows, add, errorLabel, send].forEach(stack.addArrangedSubview)
+        errorLabel.isHidden = true
+        appendField(focus: false)
+        appendField(focus: false)
+        add.addAction(UIAction { [weak self] _ in self?.appendField(focus: true) }, for: .touchUpInside)
+        send.addAction(UIAction { [weak self] _ in self?.submit() }, for: .touchUpInside)
+    }
+
+    private func appendField(focus: Bool) {
+        guard fields.count < 12 else { return }
+        let name = "Пункт \(fields.count + 1)"
+        let field = Field(name)
+        field.accessibilityLabel = name
+        fields.append(field)
+        rows.addArrangedSubview(field)
+        add.isEnabled = fields.count < 12
+        if focus { field.becomeFirstResponder() }
+    }
+
+    private func showError(_ text: String) {
+        errorLabel.text = text
+        errorLabel.isHidden = false
+        UIAccessibility.post(notification: .announcement, argument: text)
+    }
+
+    private func submit() {
+        guard accountId == Core.shared.accountId else { return showError("Аккаунт изменился") }
+        let items = fields.map { ($0.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !items.isEmpty else { return showError("Добавьте хотя бы один пункт") }
+        guard items.allSatisfy({ item in
+            item.utf8.count <= 160 && !item.contains("||") &&
+                !item.unicodeScalars.contains { $0.properties.generalCategory == .control }
+        }) else { return showError("Каждый пункт должен быть коротким, без переносов и спойлеров") }
+        var body: JSON = ["_account_id": accountId, "conversation_id": conversationId,
+                          "text": items.map { "- [ ] " + $0 }.joined(separator: "\n")]
+        if let replyId { body["reply_to"] = replyId }
+        send.isEnabled = false
+        errorLabel.isHidden = true
+        Core.shared.call("send_text", body) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                Haptics.confirm()
+                self.done?()
+                self.dismiss(animated: !Theme.reducedMotion)
+            case .failure(let error):
+                self.send.isEnabled = true
+                self.showError(error.message)
+            }
+        }
+    }
+}
+
 final class NewPollViewController: SheetViewController {
     private let cid: String
     private let question = Field("Вопрос")

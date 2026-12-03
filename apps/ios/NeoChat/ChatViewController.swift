@@ -1126,6 +1126,17 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             UIAction(title: "Камера", image: UIImage(systemName: "camera")) { [weak self] _ in self?.takePhoto() },
             UIAction(title: "Файл", image: UIImage(systemName: "doc")) { [weak self] _ in self?.pickFile() },
         ]
+        acts.append(UIAction(title: "Чек-лист", image: UIImage(systemName: "checklist")) { [weak self] _ in
+            guard let self, !self.blocked, self.editTarget == nil,
+                  self.accountId == Core.shared.accountId else { return }
+            let replyId = self.replyTo?.str("id")
+            let sheet = NewChecklistViewController(accountId: self.accountId, conversationId: self.conversationId, replyId: replyId)
+            sheet.done = { [weak self] in
+                guard let self, self.accountId == Core.shared.accountId else { return }
+                if let replyId, self.replyTo?.str("id") == replyId { self.setReply(nil) }
+            }
+            self.presentSheet(sheet)
+        })
         if conv.bool("can_polls") && conv.str("kind") != "direct" {
             acts.append(UIAction(title: "Опрос", image: UIImage(systemName: "chart.bar")) { [weak self] _ in
                 guard let self else { return }
