@@ -142,7 +142,7 @@ private class Layer(ctx: Context, blurDp: Float) {
         val w = bounds.width() + 2 * margin
         val h = bounds.height() + 2 * margin
         node.setPosition(0, 0, w, h)
-        node.alpha = opacity
+        node.setAlpha(opacity)
         if (w != shapeW || h != shapeH || radius != shapeR) {
             shapeW = w
             shapeH = h
