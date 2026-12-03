@@ -137,8 +137,14 @@ final class OnboardingUITests: XCTestCase {
         revealArchive()
         XCTAssertTrue(archive.isHittable)
         shot("07-archive-revealed")
-        app.buttons["Скрыть архив"].tap()
-        XCTAssertFalse(archive.isHittable)
+        let hideArchive = app.buttons["Скрыть архив"]
+        hideArchive.tap()
+        // The navigation control disappears immediately, but the row collapses with a spring.
+        let archiveCollapsed = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in !hideArchive.exists && !archive.isHittable },
+            object: nil
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [archiveCollapsed], timeout: 5), .completed, "Archive must finish collapsing")
         revealArchive()
         XCTAssertTrue(archive.isHittable, "Archive must stay tappable after releasing the pull")
         archive.tap()
