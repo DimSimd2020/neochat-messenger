@@ -143,9 +143,15 @@ class GlassDrawable(
         val through = backdrop
         val owner = host ?: callback as? View
         val blurred = through != null && owner != null && level > 0f &&
-            through.draw(c, owner, bounds, path, minOf(cr?.max() ?: radius, rect.width() / 2, rect.height() / 2))
+            through.draw(c, owner, bounds, path,
+                minOf(cr?.max() ?: radius, rect.width() / 2, rect.height() / 2), level)
         if (color != 0 && level > 0f) {
-            val thin = if (blurred) THIN else if (kind == Kind.ACTION) FROSTED else 1f
+            val thin = when {
+                blurred && kind == Kind.GLASS -> if (p.dark) 0.50f else 0.46f
+                blurred -> THIN
+                kind == Kind.ACTION -> FROSTED
+                else -> 1f
+            }
             fill.color = color
             fill.alpha = (fill.alpha * level.coerceAtMost(1f) * thin).toInt()
             c.drawPath(path, fill)

@@ -55,15 +55,16 @@ class BackdropSource(ctx: Context) : FrameLayout(ctx) {
  * The surface must not lie inside [source]: while the source is being recorded, nested requests get
  * no blur, and the surface would otherwise frost its own picture.
  */
-class BackdropBlur(private val source: BackdropSource, private val blurDp: Float = 12f) {
+class BackdropBlur(private val source: BackdropSource, private val blurDp: Float = 8f) {
     private val here = IntArray(2)
     private val there = IntArray(2)
     private var layer: Any? = null
     private var off = Build.VERSION.SDK_INT < 31 ||
         source.context.getSystemService(ActivityManager::class.java)?.isLowRamDevice == true
 
-    fun draw(c: Canvas, host: View, bounds: Rect, path: Path, radius: Float): Boolean {
-        if (off || recording || !c.isHardwareAccelerated || source.width == 0 || bounds.isEmpty) return false
+    fun draw(c: Canvas, host: View, bounds: Rect, path: Path, radius: Float, opacity: Float = 1f): Boolean {
+        if (off || recording || !c.isHardwareAccelerated || source.width == 0 || source.height == 0 ||
+            bounds.isEmpty || opacity <= 0f) return false
         if (Build.VERSION.SDK_INT >= 31) {
             try {
                 val l = layer as? Layer ?: Layer(host.context, blurDp).also { layer = it }
@@ -71,7 +72,8 @@ class BackdropBlur(private val source: BackdropSource, private val blurDp: Float
                 source.getLocationOnScreen(there)
                 recording = true
                 try {
-                    l.draw(c, source, here[0] - there[0] + bounds.left, here[1] - there[1] + bounds.top, bounds, path, radius)
+                    l.draw(c, source, here[0] - there[0] + bounds.left,
+                        here[1] - there[1] + bounds.top, bounds, path, radius, opacity.coerceAtMost(1f))
                 } finally {
                     recording = false
                 }
@@ -128,17 +130,19 @@ private class Layer(ctx: Context, blurDp: Float) {
     private val node = RenderNode("glass-backdrop")
     private val blur = ctx.dpf(blurDp)
     /** Room around the surface, so that the blur and the bend at the rim have something to read. */
-    private val margin = ctx.dp(18)
-    private val depth = ctx.dpf(14)
+    private val margin = ctx.dp(maxOf(24f, blurDp * 2f))
+    private val depth = ctx.dpf(15)
+    private val dispersion = ctx.dpf(0.65f)
     private var shapeW = 0
     private var shapeH = 0
     private var shapeR = -1f
 
     /** [x] and [y] are where the surface starts in the coordinates of [source]. */
-    fun draw(c: Canvas, source: View, x: Int, y: Int, bounds: Rect, path: Path, radius: Float) {
+    fun draw(c: Canvas, source: View, x: Int, y: Int, bounds: Rect, path: Path, radius: Float, opacity: Float) {
         val w = bounds.width() + 2 * margin
         val h = bounds.height() + 2 * margin
         node.setPosition(0, 0, w, h)
+        node.alpha = opacity
         if (w != shapeW || h != shapeH || radius != shapeR) {
             shapeW = w
             shapeH = h
@@ -152,17 +156,21 @@ private class Layer(ctx: Context, blurDp: Float) {
         } finally {
             node.endRecording()
         }
-        c.save()
-        c.clipPath(path)
-        c.translate((bounds.left - margin).toFloat(), (bounds.top - margin).toFloat())
-        c.drawRenderNode(node)
-        c.restore()
+        val checkpoint = c.save()
+        try {
+            c.clipPath(path)
+            c.translate((bounds.left - margin).toFloat(), (bounds.top - margin).toFloat())
+            c.drawRenderNode(node)
+        } finally {
+            c.restoreToCount(checkpoint)
+        }
     }
 
     private fun effect(w: Int, h: Int, radius: Float): RenderEffect {
         val blurred = RenderEffect.createBlurEffect(blur, blur, Shader.TileMode.MIRROR)
-        if (Build.VERSION.SDK_INT >= 33) lens(w, h, radius, blurred)?.let { return it }
-        val boost = ColorMatrix().apply { setSaturation(1.5f) }
+        // A flat blur strip has no glass lip; only refract the curved controls.
+        if (radius > 0f && Build.VERSION.SDK_INT >= 33) lens(w, h, radius, blurred)?.let { return it }
+        val boost = ColorMatrix().apply { setSaturation(1.15f) }
         return RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(boost), blurred)
     }
 
@@ -173,6 +181,7 @@ private class Layer(ctx: Context, blurDp: Float) {
         shader.setFloatUniform("inset", margin.toFloat(), margin.toFloat())
         shader.setFloatUniform("radius", radius.coerceAtMost(minOf(w, h) / 2f))
         shader.setFloatUniform("depth", minOf(depth, minOf(w, h) / 2f))
+        shader.setFloatUniform("dispersion", dispersion)
         RenderEffect.createChainEffect(RenderEffect.createRuntimeShaderEffect(shader, "content"), blurred)
     } catch (e: Throwable) {
         null
@@ -189,6 +198,7 @@ private class Layer(ctx: Context, blurDp: Float) {
             uniform float2 inset;
             uniform float radius;
             uniform float depth;
+            uniform float dispersion;
 
             float roundBox(float2 p, float2 hs, float r) {
                 float2 q = abs(p) - hs + r;
@@ -199,15 +209,22 @@ private class Layer(ctx: Context, blurDp: Float) {
                 float2 hs = size * 0.5;
                 float2 p = xy - inset - hs;
                 float d = roundBox(p, hs, radius);
+                // Skip the gradient and extra texture samples in the flat middle.
+                if (d < -depth) return content.eval(xy);
                 float2 n = float2(
                     roundBox(p + float2(1.0, 0.0), hs, radius) - roundBox(p - float2(1.0, 0.0), hs, radius),
                     roundBox(p + float2(0.0, 1.0), hs, radius) - roundBox(p - float2(0.0, 1.0), hs, radius));
                 n = n / max(length(n), 0.001);
-                float edge = clamp(1.0 + d / depth, 0.0, 1.0);
-                float bend = edge * edge * edge * depth * 0.7;
-                half4 c = content.eval(xy - n * bend);
-                half l = dot(c.rgb, half3(0.2126, 0.7152, 0.0722));
-                c.rgb = clamp(half3(l) + (c.rgb - half3(l)) * 1.5, half3(0.0), half3(c.a));
+                float edge = clamp(1.0 + d / max(depth, 0.001), 0.0, 1.0);
+                float band = edge * edge;
+                float2 sampleAt = xy - n * (band * depth * 0.90);
+                float2 split = n * (band * dispersion);
+                half4 c = content.eval(sampleAt);
+                // The lip bends the actual background, with a small colour split at the edge.
+                c.r = content.eval(sampleAt - split).r;
+                c.b = content.eval(sampleAt + split).b;
+                half gleam = half(band * band * (0.023 - 0.014 * n.y)) * c.a;
+                c.rgb = clamp(c.rgb + half3(gleam), half3(0.0), half3(c.a));
                 return c;
             }
         """
