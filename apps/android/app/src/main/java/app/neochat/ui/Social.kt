@@ -387,7 +387,10 @@ object AppLock {
         val after = Prefs.of(act).getInt("lock_after", 0) * 1000L
         if (backgroundAt != 0L && now - backgroundAt < after) return
         locked = true
-        prompt(act, "NeoChat заблокирован", cancellable = false) { locked = false }
+        prompt(act, "NeoChat заблокирован", cancellable = false) {
+            locked = false
+            act.p2p.unlocked()
+        }
     }
 
     fun forceLockOnStart() {

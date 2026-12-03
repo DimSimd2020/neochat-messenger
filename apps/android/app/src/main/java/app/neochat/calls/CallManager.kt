@@ -19,6 +19,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import app.neochat.App
 import app.neochat.core.CoreClient
+import app.neochat.p2p.NeoRtcInit
 import app.neochat.ui.objects
 import app.neochat.ui.str
 import org.json.JSONArray
@@ -147,7 +148,7 @@ object CallManager {
     @Volatile private var warming = false
 
     @Synchronized private fun factory(): PeerConnectionFactory = factory ?: run {
-        PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(app).createInitializationOptions())
+        NeoRtcInit.ensure(app)
         val adm = JavaAudioDeviceModule.builder(app)
             .setUseHardwareAcousticEchoCanceler(true)
             .setUseHardwareNoiseSuppressor(true)

@@ -18,7 +18,7 @@ import org.webrtc.SessionDescription;
 
 /**
  * One file-only connection. The caller must enforce authenticated SDP signaling
- * and explicit acceptance before using this class. All public methods run on
+ * and explicit acceptance before allowing ciphertext to flow. Public methods run on
  * one dedicated worker; no microphone, camera, media transceiver or call slot.
  */
 public final class P2pFilePeer implements AutoCloseable {
@@ -55,7 +55,7 @@ public final class P2pFilePeer implements AutoCloseable {
         if (peer == null) throw new IOException("Could not create P2P file connection");
     }
 
-    /** Create an offer only once, after receiving the selected peer's acceptance. */
+    /** Create an offer once. No payload can flow before the authenticated answer and receive credit. */
     public String offer(long ciphertextSize) throws IOException, InterruptedException {
         if (!sender || started) throw new IOException("Invalid P2P offer phase");
         checkHealthy();

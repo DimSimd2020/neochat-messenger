@@ -27,6 +27,7 @@ import app.neochat.FilesProvider
 import app.neochat.Notifier
 import app.neochat.RealtimeService
 import app.neochat.core.CoreClient
+import app.neochat.p2p.P2pActivityController
 import org.json.JSONObject
 import java.io.File
 
@@ -72,6 +73,7 @@ class MainActivity : Activity(), Sheet.Host {
     private val pageHistory = ArrayList<Screen>()
     private var pendingConversation: String? = null
     private var openChatGeneration = 0
+    internal val p2p = P2pActivityController(this)
     private val listener: (JSONObject) -> Unit = { onEvent(it) }
     private var updateBanner: View? = null
     private var updateBusy = false
@@ -107,6 +109,7 @@ class MainActivity : Activity(), Sheet.Host {
     }
 
     override fun onDestroy() {
+        p2p.destroy()
         unregisterBack?.invoke()
         slideAnim?.end()
         clearChatBack()
@@ -505,6 +508,7 @@ class MainActivity : Activity(), Sheet.Host {
     private fun onEvent(ev: JSONObject) {
         val type = ev.str("type")
         if (type == "account_notify") return
+        p2p.onEvent(ev)
         if (type == "account_selected") {
             updateBusy = false
             hideUpdateProgress()
@@ -584,6 +588,7 @@ class MainActivity : Activity(), Sheet.Host {
     }
 
     override fun onPause() {
+        p2p.paused()
         slideAnim?.end()
         clearChatBack()
         // The camera must not stay open behind another app.
@@ -606,6 +611,7 @@ class MainActivity : Activity(), Sheet.Host {
 
     override fun onResume() {
         super.onResume()
+        p2p.resumed()
         chat?.onResumed()
         // At most once an hour; the download runs in the background.
         val now = System.currentTimeMillis()

@@ -2589,6 +2589,8 @@ class ChatScreen(
             edit.clearFocus()
             hideKeyboard()
             val pm = PopupMenu(act, attach).add("Фото") { pickPhotos() }.add("Видео") { pickVideos() }.add("Камера") { takePhoto() }.add("Файл") { pickFile() }
+            if (!blocked && conv.str("kind") == "direct" && conv.optBoolean("can_media", true))
+                pm.add("Файл по P2P") { act.p2p.pick(conversationId) }
             if (!blocked) pm.add("Чек-лист") { Dialogs.newChecklist(act, conversationId) }
             if (conv.optBoolean("can_polls") && conv.str("kind") != "direct") pm.add("Опрос") { Dialogs.newPoll(act, conversationId) }
             pm.show(above = true)

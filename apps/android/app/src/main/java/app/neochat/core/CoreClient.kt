@@ -20,7 +20,8 @@ object CoreClient {
     @Volatile private var handle = 0L
     @Volatile var accountId = ""
         private set
-    @Volatile private var accountGeneration = 0L
+    @Volatile internal var accountGeneration = 0L
+        private set
 
     val isOpen get() = handle != 0L
 
