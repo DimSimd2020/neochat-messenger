@@ -70,3 +70,14 @@ Signal, но заменяет SCTP передачей между приватн�
 с этим JAR в classpath, затем выполнить класс
 `app.neochat.p2p.P2pDataChannelCheck`. Проверка моделирует callback API
 пакета WebRTC; обмен между реальными устройствами не проверялся.
+
+Отдельная проверка настоящего WebRTC на Android (без аккаунтов и сервера):
+после установки debug APK и debug APK инструментации выполните:
+
+```bash
+adb shell am instrument -w -e p2p_loop true app.neochat.test/app.neochat.ui.InteractionInstrumentation
+```
+
+Этот сценарий сравнивает байты на двух реальных WebRTC-соединениях в одном
+процессе Android. Он не заменяет проверку с двумя аккаунтами на разных
+устройствах, в том числе через NAT и TURN.

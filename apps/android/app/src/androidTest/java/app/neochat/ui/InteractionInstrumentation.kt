@@ -29,11 +29,18 @@ class InteractionInstrumentation : Instrumentation() {
     private var storyClip = ""
     private var storyCanvasOnly = false
     private var profileServer = ""
-    override fun onCreate(arguments: Bundle?) { super.onCreate(arguments); archive = arguments?.getString("archive") == "true"; fixes = arguments?.getString("fixes") == "true"; push = arguments?.getString("push") == "true"; art = arguments?.getString("art") == "true"; chatMotion = arguments?.getString("chat_motion") == "true"; storyClip = arguments?.getString("story_clip").orEmpty(); storyCanvasOnly = arguments?.getString("story_canvas_only") == "true"; profileServer=arguments?.getString("profile_server") ?: ""; start() }
+    private var p2pLoop = false
+    override fun onCreate(arguments: Bundle?) { super.onCreate(arguments); archive = arguments?.getString("archive") == "true"; fixes = arguments?.getString("fixes") == "true"; push = arguments?.getString("push") == "true"; art = arguments?.getString("art") == "true"; chatMotion = arguments?.getString("chat_motion") == "true"; storyClip = arguments?.getString("story_clip").orEmpty(); storyCanvasOnly = arguments?.getString("story_canvas_only") == "true"; profileServer=arguments?.getString("profile_server") ?: ""; p2pLoop = arguments?.getString("p2p_loop") == "true"; start() }
 
     override fun onStart() {
         val result = Bundle()
         try {
+            if (p2pLoop) {
+                checkP2pLoopback(targetContext)
+                result.putString("stream", "OK: native Android P2P WebRTC loopback and exact staged bytes\n")
+                finish(-1, result)
+                return
+            }
             if (storyCanvasOnly) {
                 runOnMainSync { checkStoryCanvas(); checkStoryTransforms() }
                 result.putString("stream", "OK: story canvas rendering, sticker/text drag, resize and rotation\n")
