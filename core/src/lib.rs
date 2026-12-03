@@ -14,6 +14,7 @@ mod conv;
 mod engine;
 mod error;
 mod files;
+pub mod p2p_files;
 mod groups;
 mod markdown;
 mod math;
