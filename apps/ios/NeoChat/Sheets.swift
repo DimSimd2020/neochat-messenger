@@ -10,9 +10,12 @@ class SheetViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = Theme.canvas
         view.addSubview(BackgroundView(frame: view.bounds))
-        navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak self] _ in
+        let close = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak self] _ in
             self?.dismiss(animated: !Theme.reducedMotion)
         })
+        close.accessibilityIdentifier = "sheetClose"
+        close.accessibilityLabel = "Закрыть"
+        navigationItem.rightBarButtonItem = close
         let scroll = UIScrollView()
         scroll.keyboardDismissMode = .interactive
         scroll.translatesAutoresizingMaskIntoConstraints = false
