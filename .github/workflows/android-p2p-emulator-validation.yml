@@ -20,7 +20,7 @@ jobs:
       - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779
         id: ndk
         with:
-          ndk-version: r26d
+          ndk-version: r29 # Newer assembler supports OpenSSL 3.6's x86 SM3/SM4 instructions.
           add-to-path: true
       - name: Install Android emulator and dependencies
         run: |
@@ -42,7 +42,6 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
-          OPENSSL_NO_ASM: "1"
         run: |
           rustup toolchain install stable --profile minimal
           rustup target add x86_64-linux-android
