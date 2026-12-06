@@ -674,22 +674,59 @@ class MainActivity : Activity(), Sheet.Host {
     /** Drops in from above on a spring; the cross sends it back up. */
     private fun showUpdateBanner(version: String, apk: File) {
         val bar = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
             background = GlassDrawable(this@MainActivity, GlassDrawable.Kind.STRONG, dpf(20))
-            setPadding(dp(18), dp(8), dp(4), dp(8))
+            setPadding(dp(16), dp(8), dp(6), dp(12))
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        bar.addView(label("Обновление $version готово", 14.5f, 600), lp(0, WRAP, 1f))
-        val install = PillButton(this, "Сохранить APK")
-        install.setOnClickListener { saveUpdateToFiles(apk) }
-        bar.addView(install, lp(WRAP, WRAP))
+        val topRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val heading = label("Обновление $version готово", 14.5f, 600)
+        topRow.addView(heading, lp(0, WRAP, 1f))
         val close = IconButton(this, app.neochat.R.drawable.ic_close, "Скрыть обновление")
         close.setOnClickListener {
             dismissedUpdate = version
             Haptics.tick(close)
             hideUpdateBanner()
         }
-        bar.addView(close, lp(dp(48), dp(48)).apply { marginStart = dp(2) })
+        topRow.addView(close, lp(dp(44), dp(44)))
+        bar.addView(topRow, lp())
+
+        val actions = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val (_, fileManagerLabel) = resolveFileManager()
+        var savedToDownloads = false
+        val primary = PillButton(this, if (Build.VERSION.SDK_INT >= 29) fileManagerLabel else "Сохранить APK")
+        primary.setOnClickListener {
+            if (Build.VERSION.SDK_INT >= 29) {
+                if (savedToDownloads) openFileManager()
+                else saveUpdateToDownloads(apk) {
+                    savedToDownloads = true
+                    heading.text = "APK сохранён в «Загрузки»"
+                    primary.setText(fileManagerLabel)
+                    openFileManager()
+                }
+            } else {
+                saveUpdateToFiles(apk) {
+                    heading.text = "APK сохранён"
+                    primary.setText(fileManagerLabel)
+                    primary.setOnClickListener { openFileManager() }
+                }
+            }
+        }
+        actions.addView(primary, lp(WRAP, WRAP))
+        if (Build.VERSION.SDK_INT >= 29) {
+            val pickFolder = PillButton(this, "Сохранить в…", primary = false)
+            pickFolder.setOnClickListener {
+                saveUpdateToFiles(apk) {
+                    savedToDownloads = true
+                    heading.text = "APK сохранён"
+                    primary.setText(fileManagerLabel)
+                    pickFolder.visibility = View.GONE
+                }
+            }
+            actions.addView(pickFolder, lp(WRAP, WRAP).apply { marginStart = dp(8) })
+        }
+        bar.addView(actions, lp().apply { topMargin = dp(4); marginEnd = dp(10) })
+
         overlay.addView(bar, flp(MATCH, WRAP, Gravity.TOP).apply { setMargins(dp(12), top + dp(8), dp(12), 0) })
         updateBanner = bar
         Haptics.confirm(bar)
@@ -713,8 +750,82 @@ class MainActivity : Activity(), Sheet.Host {
         bar.animate().alpha(0f).setDuration(200).start()
     }
 
+    /** Resolves the user's file manager app and builds a descriptive button label for it. */
+    private fun resolveFileManager(): Pair<Intent, String> {
+        val candidates = mutableListOf(
+            Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)
+        )
+        if (Build.VERSION.SDK_INT >= 29) {
+            candidates += Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_FILES)
+        }
+        candidates += Intent(Intent.ACTION_VIEW).setType("vnd.android.document/directory")
+        for (candidate in candidates) {
+            val info = packageManager.resolveActivity(candidate, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+                ?: continue
+            val pkg = info.activityInfo?.packageName.orEmpty()
+            val appName = info.loadLabel(packageManager)?.toString()?.trim().orEmpty()
+            val concrete = pkg.isNotEmpty() && pkg != "android" && appName.isNotEmpty()
+            val intent = if (concrete) candidate else Intent.createChooser(candidate, "Открыть через файловый менеджер")
+            val label = if (concrete) "Открыть через «$appName»" else "Открыть через файловый менеджер"
+            return intent to label
+        }
+        val fallback = Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)
+        return fallback to "Открыть через файловый менеджер"
+    }
+
+    private fun openFileManager() {
+        val (intent, _) = resolveFileManager()
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(intent) }.onFailure {
+            toast("Откройте сохранённый APK в файловом менеджере")
+        }
+    }
+
+    /** Copies the verified APK into shared Downloads on Android 10+ without storage permissions. */
+    @TargetApi(29)
+    private fun saveUpdateToDownloads(apk: File, onSaved: () -> Unit) {
+        if (exportingUpdateApk) return
+        if (!apk.isFile || !apk.name.endsWith(".apk", ignoreCase = true)) {
+            toast("Скачанный APK недоступен. Повторите загрузку")
+            return
+        }
+        exportingUpdateApk = true
+        Thread {
+            var inserted: android.net.Uri? = null
+            val error = runCatching {
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Downloads.DISPLAY_NAME, apk.name)
+                    put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
+                    put(android.provider.MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS)
+                    put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw java.io.IOException("Не удалось создать файл в «Загрузках»")
+                inserted = uri
+                apk.inputStream().use { input ->
+                    val output = contentResolver.openOutputStream(uri, "w")
+                        ?: throw java.io.IOException("Нет доступа к «Загрузкам»")
+                    output.use { input.copyTo(it, 64 * 1024) }
+                }
+                val ready = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+                }
+                contentResolver.update(uri, ready, null, null)
+            }.exceptionOrNull()
+            if (error != null) inserted?.let { runCatching { contentResolver.delete(it, null, null) } }
+            runOnUiThread {
+                exportingUpdateApk = false
+                if (error == null) {
+                    onSaved()
+                } else {
+                    saveUpdateToFiles(apk, onSaved)
+                }
+            }
+        }.start()
+    }
+
     /** The file manager, not NeoChat, requests installation after the user saves the update. */
-    private fun saveUpdateToFiles(apk: File) {
+    private fun saveUpdateToFiles(apk: File, onSaved: (() -> Unit)? = null) {
         if (exportingUpdateApk) return
         if (!apk.isFile || !apk.name.endsWith(".apk", ignoreCase = true)) {
             toast("Скачанный APK недоступен. Повторите загрузку")
@@ -724,6 +835,10 @@ class MainActivity : Activity(), Sheet.Host {
             .addCategory(Intent.CATEGORY_OPENABLE)
             .setType("application/vnd.android.package-archive")
             .putExtra(Intent.EXTRA_TITLE, apk.name)
+            .putExtra(
+                android.provider.DocumentsContract.EXTRA_INITIAL_URI,
+                android.provider.DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download")
+            )
         startForResult(picker) { resultCode, data ->
             val destination = data?.data
             if (resultCode != RESULT_OK || destination == null) return@startForResult
@@ -740,8 +855,13 @@ class MainActivity : Activity(), Sheet.Host {
                 runOnUiThread {
                     exportingUpdateApk = false
                     if (error == null) {
-                        hideUpdateBanner()
-                        toast("APK сохранён. Откройте его через приложение «Файлы» и установите")
+                        if (onSaved != null) {
+                            onSaved()
+                        } else {
+                            hideUpdateBanner()
+                        }
+                        val (_, openLabel) = resolveFileManager()
+                        toast("APK сохранён", openLabel) { openFileManager() }
                     } else {
                         toast("Не удалось сохранить APK: " + (error.message ?: "ошибка записи"))
                     }
