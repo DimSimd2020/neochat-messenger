@@ -37,7 +37,10 @@ private fun showOrganization(act: MainActivity, org: JSONObject, profileChanged:
     val refresh = { sheet.dismiss(); profileChanged(); showOrganizations(act, profileChanged) }
     if (role == "invited") {
         sheet.organizationButton("Принять приглашение") {
-            updateOrganization(act, id, "accept", done = refresh)
+            updateOrganization(act, id, "accept") {
+                OrganizationBadges.refresh()
+                refresh()
+            }
         }
         sheet.organizationButton("Отклонить") {
             updateOrganization(act, id, "decline", done = refresh)

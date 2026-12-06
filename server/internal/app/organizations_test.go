@@ -49,26 +49,34 @@ func TestOrganizationAccess(t *testing.T) {
 	if len(organizations) != 1 || organizations[0].Role != "invited" {
 		t.Fatalf("invitations = %+v", organizations)
 	}
+	request(outsider, "GET", badgePath, nil, &badges, 200)
+	if len(badges) != 0 {
+		t.Fatal("invited user received a badge before accepting")
+	}
 	action(member, map[string]string{"action": "accept"}, 204)
 	action(member, map[string]string{"action": "badge", "badge": "⚡"}, 403)
 	action(member, map[string]string{"action": "invite", "username": "outsider"}, 403)
-	request(outsider, "GET", badgePath, nil, &badges, 200)
-	if len(badges) != 0 {
-		t.Fatal("regular member received a badge")
-	}
-	action(owner, map[string]string{"action": "role", "user_id": member.userID, "role": "admin"}, 204)
 	action(owner, map[string]string{"action": "badge", "badge": "test⚡"}, 400)
 	action(owner, map[string]string{"action": "badge", "badge": "⚡"}, 204)
+	request(outsider, "GET", badgePath, nil, &badges, 200)
+	if len(badges) != 1 || badges[0]["name"] != "NeoChat" || badges[0]["emoji"] != "⚡" {
+		t.Fatalf("member badges = %+v", badges)
+	}
+	action(owner, map[string]string{"action": "role", "user_id": member.userID, "role": "admin"}, 204)
 	request(outsider, "GET", badgePath, nil, &badges, 200)
 	if len(badges) != 1 || badges[0]["name"] != "NeoChat" || badges[0]["emoji"] != "⚡" {
 		t.Fatalf("admin badges = %+v", badges)
 	}
 	action(member, map[string]string{"action": "invite", "username": "outsider"}, 204)
 	action(outsider, map[string]string{"action": "decline"}, 204)
+	request(outsider, "GET", "/v1/users/"+outsider.userID+"/organization-badges", nil, &badges, 200)
+	if len(badges) != 0 {
+		t.Fatal("declined user received a badge")
+	}
 	action(owner, map[string]string{"action": "role", "user_id": member.userID, "role": "member"}, 204)
 	request(outsider, "GET", badgePath, nil, &badges, 200)
-	if len(badges) != 0 {
-		t.Fatal("revoked administrator kept a badge")
+	if len(badges) != 1 || badges[0]["name"] != "NeoChat" || badges[0]["emoji"] != "⚡" {
+		t.Fatalf("demoted member lost badge = %+v", badges)
 	}
 
 	for _, kind := range []string{"channel", "group"} {
@@ -134,15 +142,29 @@ func TestOrganizationIcon(t *testing.T) {
 	request(visitor, http.MethodPut, path, icon.Bytes(), 403)
 	request(owner, http.MethodPut, path, []byte("not a PNG"), 400)
 	request(owner, http.MethodPut, path, icon.Bytes(), 204)
+	// Invite visitor: no icon badge until accepted, then shown for regular member too.
+	if status, _ := owner.do("POST", "/v1/organizations/"+id, map[string]string{"action": "invite", "username": visitor.username}, nil); status != 204 {
+		t.Fatalf("invite status = %d", status)
+	}
 	var badges map[string][]map[string]string
 	body := map[string][]string{"user_ids": {owner.userID, visitor.userID}}
 	if status, _ := visitor.do("POST", "/v1/organization-badges", body, &badges); status != 200 {
 		t.Fatalf("badge lookup status = %d", status)
 	}
 	if len(badges[owner.userID]) != 1 || len(badges[visitor.userID]) != 0 {
-		t.Fatalf("badges = %+v", badges)
+		t.Fatalf("invited badges = %+v", badges)
 	}
-	firstID := badges[owner.userID][0]["icon_id"]
+	if status, _ := visitor.do("POST", "/v1/organizations/"+id, map[string]string{"action": "accept"}, nil); status != 204 {
+		t.Fatalf("accept status = %d", status)
+	}
+	badges = nil
+	if status, _ := visitor.do("POST", "/v1/organization-badges", body, &badges); status != 200 {
+		t.Fatalf("badge lookup after accept status = %d", status)
+	}
+	if len(badges[owner.userID]) != 1 || len(badges[visitor.userID]) != 1 {
+		t.Fatalf("member badges = %+v", badges)
+	}
+	firstID := badges[visitor.userID][0]["icon_id"]
 	iconPath := "/v1/organization-icons/" + firstID
 	if got := request(visitor, http.MethodGet, iconPath, nil, 200); !bytes.Equal(got, icon.Bytes()) {
 		t.Fatal("downloaded icon differs from the upload")

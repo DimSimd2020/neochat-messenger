@@ -80,7 +80,7 @@ func (s *Server) handleOrganizationBadges(w http.ResponseWriter, r *http.Request
 	}
 	rows, err := s.db.Query(r.Context(), `SELECT o.name, o.badge FROM organization_members m
 		JOIN organizations o ON o.id=m.organization_id
-		WHERE m.user_id=$1 AND m.role IN ('owner','admin') ORDER BY lower(o.name)`, user)
+		WHERE m.user_id=$1 AND m.role IN ('owner','admin','member') ORDER BY lower(o.name)`, user)
 	if err != nil {
 		s.fail(w, r, err)
 		return

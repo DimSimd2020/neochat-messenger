@@ -37,7 +37,7 @@ func (s *Server) handleOrganizationBadgesBatch(w http.ResponseWriter, r *http.Re
 	}
 	rows, err := s.db.Query(r.Context(), `SELECT m.user_id, o.name, coalesce(o.icon_id::text,'')
 		FROM organization_members m JOIN organizations o ON o.id=m.organization_id
-		WHERE m.user_id=ANY($1::uuid[]) AND m.role IN ('owner','admin')
+		WHERE m.user_id=ANY($1::uuid[]) AND m.role IN ('owner','admin','member')
 		ORDER BY m.user_id, lower(o.name)`, req.Users)
 	if err != nil {
 		s.fail(w, r, err)
