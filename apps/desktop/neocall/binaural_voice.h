@@ -51,14 +51,14 @@ private:
         return 1.f - std::exp(-1.f / (seconds * float(rate)));
     }
 
-    std::int16_t ear(float delay, float far, float &low) const {
+    std::int16_t ear(float delay, float farAmount, float &low) const {
         const auto whole = static_cast<std::size_t>(delay);
         const auto mask = history_.size() - 1;
         const float a = history_[(head_ - whole) & mask];
         const float b = history_[(head_ - whole - 1) & mask];
         const float direct = a + (delay - float(whole)) * (b - a);
         low += lowpass_ * (direct - low);
-        const float shadow = 0.8f * far;
+        const float shadow = 0.8f * farAmount;
         const float sample = gain_ * (direct + shadow * (low - direct));
         return static_cast<std::int16_t>(std::clamp(std::lround(sample), -32768l, 32767l));
     }
