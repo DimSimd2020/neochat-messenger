@@ -160,8 +160,10 @@ class HomeScreen(private val act: MainActivity) : Screen {
     private val root = FrameLayout(ctx)
     override val view: View = root
     override val pageBackground = BackgroundView(ctx)
-    /** What the glass of the header and of the bar looks through: the pages, down to the edge of the screen. */
-    private val stage = BackdropSource(ctx)
+    /** Background-only source for glass controls that sit inside [stage] (search and filter tabs). */
+    private val bgStage = BackdropSource(ctx)
+    /** What the glass of the header and of the bar looks through: the background plus pages, down to the edge of the screen. */
+    private val stage = BackdropSource(ctx, pageBackground)
     private val column = LinearLayout(ctx)
     private val headerSpace = View(ctx)
     private val header = FrameLayout(ctx)
@@ -214,7 +216,8 @@ class HomeScreen(private val act: MainActivity) : Screen {
 
     init {
         column.orientation = LinearLayout.VERTICAL
-        root.addView(pageBackground, FrameLayout.LayoutParams(MATCH, MATCH))
+        bgStage.addView(pageBackground, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(bgStage, FrameLayout.LayoutParams(MATCH, MATCH))
         root.addView(stage, FrameLayout.LayoutParams(MATCH, MATCH))
         // The profile has no room kept for the header: its cover begins at the top of the screen and shows through the glass.
         stage.addView(profilePage, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -259,6 +262,7 @@ class HomeScreen(private val act: MainActivity) : Screen {
         header.addView(brandPill, FrameLayout.LayoutParams(WRAP, dp(48), Gravity.TOP or Gravity.START).apply { marginStart = dp(16) })
         actionsPill.gravity = Gravity.CENTER_VERTICAL
         actionsPill.background = capsule(actionsPill)
+        actionsPill.elevation = ctx.dpf(6)
         val compose = IconButton(ctx, R.drawable.ic_compose, "Новый чат")
         compose.setOnClickListener { Dialogs.newChat(act) }
         actionsPill.addView(compose, lp(dp(48), dp(48)))
@@ -302,10 +306,12 @@ class HomeScreen(private val act: MainActivity) : Screen {
     private fun buildChats() {
         chatsPage.orientation = LinearLayout.VERTICAL
         chatsPage.addView(stories, lp(MATCH, WRAP))
+        chatSearch.frostGlass(bgStage)
         chatsPage.addView(chatSearch, lp(MATCH, dp(48)).apply { setMargins(dp(16), dp(4), dp(16), 0) })
         watch(chatSearch) { reloadChats(true) }
         val chips = LinearLayout(ctx)
         chips.gravity = Gravity.CENTER_VERTICAL
+        filterTabs.blurBehind(bgStage)
         filterTabs.onSelect = { i ->
             filter = i
             applyChats(true)
@@ -498,9 +504,11 @@ class HomeScreen(private val act: MainActivity) : Screen {
 
     private fun buildContacts() {
         contactsPage.orientation = LinearLayout.VERTICAL
+        contactSearch.frostGlass(bgStage)
         contactsPage.addView(contactSearch, lp(MATCH, dp(48)).apply { setMargins(dp(16), dp(4), dp(16), 0) })
         watch(contactSearch) { reloadContacts(true) }
         val scanQr = IconButton(ctx, R.drawable.ic_qr, "Добавить по QR-коду", glass = true)
+        scanQr.frostGlass(bgStage)
         scanQr.setOnClickListener { Qr.scanContact(act) }
         val searchRow = contactsPage.getChildAt(0)
         contactsPage.removeView(searchRow)
@@ -1003,7 +1011,9 @@ class BottomNav(ctx: Context, items: List<Pair<Int, String>>, private val textOn
             fill.clearShadowLayer()
         }
         c.restore()
-        fill.color = blendColor(p.glassStrong, if (p.dark) 0x29FFFFFF else 0x59FFFFFF, lift)
+        val restLens = if (p.dark) 0x2EFFFFFF else 0xB8FFFFFF.toInt()
+        val liftLens = if (p.dark) 0x48FFFFFF else 0xD6FFFFFF.toInt()
+        fill.color = blendColor(restLens, liftLens, lift)
         c.drawRoundRect(lens, r, r, fill)
         // Under the lens the items are larger and in the accent color, cut to its shape.
         c.save()
@@ -1012,13 +1022,12 @@ class BottomNav(ctx: Context, items: List<Pair<Int, String>>, private val textOn
         c.scale(m, m, lensX, cy)
         items(c, cy, lensIcons)
         c.restore()
-        if (lift > 0.01f) {
-            // A highlight along the top edge, as light catching the glass.
-            shine.shader = android.graphics.LinearGradient(0f, lens.top, 0f, cy, android.graphics.Color.argb((96 * lift).toInt(), 255, 255, 255), 0x00FFFFFF, android.graphics.Shader.TileMode.CLAMP)
-            c.drawRoundRect(lens.left + dpf(2), lens.top + dpf(1.5f), lens.right - dpf(2), cy, r, r, shine)
-        }
+        // Specular highlight along the upper bevel of the lens, intensifying as it lifts.
+        val shineAlpha = ((if (p.dark) 38 else 110) + (70 * lift)).toInt().coerceAtMost(255)
+        shine.shader = android.graphics.LinearGradient(0f, lens.top, 0f, cy, android.graphics.Color.argb(shineAlpha, 255, 255, 255), 0x00FFFFFF, android.graphics.Shader.TileMode.CLAMP)
+        c.drawRoundRect(lens.left + dpf(2), lens.top + dpf(1.5f), lens.right - dpf(2), cy, r, r, shine)
         rimPaint.strokeWidth = dpf(1) + dpf(0.6f) * lift
-        rimPaint.color = blendColor(p.rim, 0xD9FFFFFF.toInt(), lift * 0.8f)
+        rimPaint.color = blendColor(if (p.dark) 0x58FFFFFF else 0xCCFFFFFF.toInt(), 0xE6FFFFFF.toInt(), lift * 0.85f)
         c.drawRoundRect(lens, r, r, rimPaint)
         for (i in 0 until count) if (getChildAt(i).isFocused) {
             rimPaint.color = p.accent

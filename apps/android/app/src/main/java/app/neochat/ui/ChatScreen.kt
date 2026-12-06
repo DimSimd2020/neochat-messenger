@@ -388,8 +388,8 @@ class ChatScreen(
     // history
     private val list = RecyclerView(ctx)
 
-    /** What the plates of this screen look through, blurred: the history with the button over it. */
-    private val listHolder = BackdropSource(ctx)
+    /** What the plates of this screen look through, blurred: the background and history. */
+    private val listHolder = BackdropSource(ctx, pageBackground)
     private val layout = object : LinearLayoutManager(ctx) {
         init { stackFromEnd = true }
 
@@ -517,7 +517,8 @@ class ChatScreen(
         })
         listHolder.addView(list, FrameLayout.LayoutParams(MATCH, MATCH))
         jump.visibility = View.GONE
-        jump.elevation = ctx.dpf(4)
+        jump.frostGlass(listHolder)
+        jump.elevation = ctx.dpf(6)
         jump.setOnClickListener { scrollToBottom(true) }
         root.addView(jump, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(16), dp(12)) })
         // This space reserves the interactive history area; the actual list is behind the islands.
@@ -558,6 +559,7 @@ class ChatScreen(
         // of the source, so neither can capture itself while the history scrolls underneath.
         header.background = GlassDrawable(ctx, radius = ctx.dpf(30))
         header.frostGlass(listHolder)
+        header.elevation = ctx.dpf(6)
         header.setPadding(dp(4), dp(6), dp(4), dp(6))
         val back = IconButton(ctx, R.drawable.ic_back, "Вернуться к чатам")
         back.setOnClickListener { act.closeChat() }
@@ -880,7 +882,9 @@ class ChatScreen(
 
     private fun buildPinBar() {
         pinBar.gravity = Gravity.CENTER_VERTICAL
-        pinBar.background = GlassDrawable(ctx, GlassDrawable.Kind.NONE, ctx.dpf(20)).apply { rim = true }
+        pinBar.background = GlassDrawable(ctx, GlassDrawable.Kind.GLASS, ctx.dpf(20))
+        pinBar.frostGlass(listHolder)
+        pinBar.elevation = ctx.dpf(4)
         pinBar.setPadding(dp(14), dp(4), dp(4), dp(4))
         pinBar.isClickable = true
         pinBar.isFocusable = true
@@ -2561,6 +2565,7 @@ class ChatScreen(
         composerBox.orientation = LinearLayout.VERTICAL
         composerBox.background = composerBg
         composerBox.frostGlass(listHolder)
+        composerBox.elevation = ctx.dpf(6)
         replyBar.gravity = Gravity.CENTER_VERTICAL
         replyBar.setPadding(dp(18), dp(8), dp(4), 0)
         replyLine.background = GradientDrawable().apply { cornerRadius = ctx.dpf(2) }

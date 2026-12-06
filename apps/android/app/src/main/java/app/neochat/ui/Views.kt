@@ -147,8 +147,10 @@ class GlassDrawable(
                 minOf(cr?.max() ?: radius, rect.width() / 2, rect.height() / 2), level)
         if (color != 0 && level > 0f) {
             val thin = when {
-                blurred && kind == Kind.GLASS -> if (p.dark) 0.50f else 0.46f
+                blurred && kind == Kind.GLASS -> if (p.dark) 0.20f else 0.24f
+                blurred && kind == Kind.STRONG -> if (p.dark) 0.50f else 0.56f
                 blurred -> THIN
+                kind == Kind.GLASS -> if (p.dark) 0.68f else 0.78f
                 kind == Kind.ACTION -> FROSTED
                 else -> 1f
             }
@@ -170,12 +172,12 @@ class GlassDrawable(
             c.drawPath(path, fill)
         }
         if (rim && level > 0f && (blurred || ((kind == Kind.GLASS || kind == Kind.ACTION) && radius >= ctx.dpf(14)))) {
-            // Light caught along the top edge of the glass.
-            val band = minOf(rect.height() / 2, ctx.dpf(24))
+            // Subtle light caught along the top bevel of the glass.
+            val band = minOf(rect.height() * 0.36f, ctx.dpf(22))
             val key = (rect.top.toInt() * 31 + band.toInt()) * 2 + (if (p.dark) 1 else 0)
             if (sheen.shader == null || key != sheenKey) {
                 sheenKey = key
-                sheen.shader = LinearGradient(0f, rect.top, 0f, rect.top + band, if (p.dark) 0x30FFFFFF else 0x99FFFFFF.toInt(), 0x00FFFFFF, Shader.TileMode.CLAMP)
+                sheen.shader = LinearGradient(0f, rect.top, 0f, rect.top + band, if (p.dark) 0x22FFFFFF else 0x70FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP)
             }
             sheen.alpha = (255 * level.coerceAtMost(1f)).toInt()
             c.save()
@@ -184,17 +186,26 @@ class GlassDrawable(
             c.restore()
         }
         if (rim && kind != Kind.OUTGOING && level > 0f) {
-            // Brightest at the corners the light falls on, and the colour of the palette between them.
+            // Crisp specular catchlights on opposite corners, tapering through the palette rim.
             val key = (((rect.left.toInt() * 31 + rect.top.toInt()) * 31 + rect.right.toInt()) * 31 + rect.bottom.toInt()) * 31 + p.rim + (if (p.dark) 1 else 0)
             if (stroke.shader == null || key != rimKey) {
                 rimKey = key
-                val near = if (p.dark) 0xB0FFFFFF.toInt() else 0xFFFFFFFF.toInt()
-                val far = if (p.dark) 0x66FFFFFF else 0xAAFFFFFF.toInt()
-                stroke.shader = LinearGradient(rect.left, rect.top, rect.right, rect.bottom, intArrayOf(near, p.rim, p.rim, far), floatArrayOf(0f, 0.3f, 0.7f, 1f), Shader.TileMode.CLAMP)
+                val near = if (p.dark) 0xCCFFFFFF.toInt() else 0xFFFFFFFF.toInt()
+                val far = if (p.dark) 0x78FFFFFF else 0xCCFFFFFF.toInt()
+                stroke.shader = LinearGradient(rect.left, rect.top, rect.right, rect.bottom, intArrayOf(near, p.rim, p.rim, far), floatArrayOf(0f, 0.28f, 0.72f, 1f), Shader.TileMode.CLAMP)
             }
             stroke.alpha = (255 * level.coerceAtMost(1f)).toInt()
             c.drawPath(path, stroke)
         }
+    }
+
+    override fun getOutline(outline: android.graphics.Outline) {
+        if (corners != null) {
+            super.getOutline(outline)
+            return
+        }
+        outline.setRoundRect(bounds, radius.coerceAtMost(minOf(bounds.width(), bounds.height()) / 2f))
+        outline.alpha = 0.25f
     }
 
     private companion object {
