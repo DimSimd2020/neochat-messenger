@@ -425,8 +425,6 @@ impl Inner {
             "p2p_finish" => self.p2p_finish(p),
             "p2p_cancel" => self.p2p_close(p, true),
             "p2p_close" => self.p2p_close(p, false),
-            "remote_ice" => self.ice_servers(),
-            "remote_signal" => self.queue_remote_signal(p),
             "call_start" => self.call_start(p),
             "call_offer" => self.call_offer(p),
             "call_accept" => self.call_accept(p),

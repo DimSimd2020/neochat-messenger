@@ -15,7 +15,17 @@ use crate::engine::{Inner, s};
 use crate::error::{Error, Result};
 use crate::outbox::Payload;
 use crate::p2p_files::{self, FileOffer, StagedFile};
-use crate::remote_signal::{canonical_uuid, fresh};
+
+const MAX_AGE_MS: i64 = 30_000;
+const MAX_FUTURE_MS: i64 = 5_000;
+
+fn canonical_uuid(v: &str) -> bool {
+    Uuid::parse_str(v).is_ok_and(|id| !id.is_nil() && id.to_string() == v)
+}
+
+pub(crate) fn fresh(ts: i64, now: i64) -> bool {
+    ts > now.saturating_sub(MAX_AGE_MS) && ts <= now.saturating_add(MAX_FUTURE_MS)
+}
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]

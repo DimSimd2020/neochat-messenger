@@ -1780,53 +1780,6 @@ fn spoilers_and_one_time_media() {
 }
 
 #[test]
-fn neoremote_signal_reaches_only_target_own_device() {
-    let Some(e) = env() else { return };
-    let username = uname("remote_owner");
-    let (owner, _) = register(&e, &username);
-    let (stranger, _) = register(&e, &uname("remote_outsider"));
-    let target = Client::new();
-    let extra = Client::new();
-    for (device, name) in [(&target, "remote target"), (&extra, "remote bystander")] {
-        device.call(
-            "login",
-            json!({"server": e.server, "username": username, "password": "correct horse battery",
-                "device_name": name, "platform": "android"}),
-        );
-    }
-    owner.sync();
-    let saved = owner.call("open_saved", json!({}));
-    let cid = saved["id"].as_str().unwrap();
-    owner.sync();
-    target.sync();
-    extra.sync();
-    let device_id = |client: &Client| client.core.as_ref().unwrap().inner.me().unwrap().1;
-    let id = uuid::Uuid::new_v4().to_string();
-    let request = |target_id: String| json!({"conversation_id": cid, "signal": {
-        "op": "offer", "id": id, "target_device_id": target_id,
-        "sdp": "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
-    }});
-    assert!(owner.try_call("remote_signal", request(device_id(&owner))).is_err());
-    assert!(owner.try_call("remote_signal", request(device_id(&stranger))).is_err());
-    owner.call("remote_signal", request(device_id(&target)));
-    owner.sync();
-    target.sync();
-    extra.sync();
-    let count = |client: &Client| client.events.lock().unwrap().iter()
-        .filter(|ev| ev["type"] == "remote_signal" && ev["signal"]["id"] == id).count();
-    assert_eq!(count(&target), 1);
-    assert_eq!(count(&extra), 0);
-    assert_eq!(count(&owner), 0);
-    assert!(target.messages(cid).is_empty());
-    assert!(extra.messages(cid).is_empty());
-    assert!(owner.messages(cid).is_empty());
-    // Re-fetching and processing duplicate sync pages does not re-open the local prompt.
-    target.core.as_ref().unwrap().inner.db().conn.execute("DELETE FROM kv WHERE k='cursor'", []).unwrap();
-    target.sync();
-    assert_eq!(count(&target), 1);
-}
-
-#[test]
 fn p2p_signal_and_stage_require_the_exact_accepting_device() {
     let Some(e) = env() else { return };
     let (a, _) = register(&e, &uname("p2p_a"));

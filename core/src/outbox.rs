@@ -499,7 +499,7 @@ impl Inner {
     fn send_one(self: &Arc<Self>, id: &str, conv: &str, payload: &[u8], mut request: Option<Vec<u8>>, att_path: Option<String>, mut att_id: Option<String>) -> Result<()> {
         let mut payload: Payload = serde_json::from_slice(payload)?;
         if (payload.kind == "story" && !crate::stories::publishable(&payload, now_ms()))
-            || (matches!(payload.kind.as_str(), "neoremote" | "p2p_file") && !crate::remote_signal::fresh(payload.ts, now_ms()))
+            || (payload.kind == "p2p_file" && !crate::p2p_sessions::fresh(payload.ts, now_ms()))
         {
             self.db().conn.execute("DELETE FROM outbox WHERE id=?1", [id])?;
             return Ok(());
@@ -632,13 +632,6 @@ impl Inner {
         let mut db = self.db();
         let tx = db.conn.transaction()?;
         let remote_target = match payload.kind.as_str() {
-            "neoremote" => {
-                let target = crate::remote_signal::validate_route(&tx, payload, &me, &my_dev)?;
-                if recipients.iter().any(|r| r["user_id"].as_str() != Some(me.as_str())) {
-                    return Err(Error::Invalid("Некорректный маршрут NeoRemote".into()));
-                }
-                Some((me.clone(), target))
-            }
             "p2p_file" => Some(crate::p2p_sessions::validate_route(&tx, payload, &me, &my_dev)?),
             _ => None,
         };

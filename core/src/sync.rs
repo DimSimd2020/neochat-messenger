@@ -405,7 +405,6 @@ impl Inner {
         // View-once files somebody else has just opened: their local copies go after the commit.
         let mut seen: Vec<(String, bool)> = Vec::new();
         let mut service: Option<(Payload, String)> = None;
-        let mut remote_event = None;
         let mut p2p_signal = None;
         let payload = payload.map(|p| {
             if crate::groups::may_post(&tx, &conv, &sender, &p.kind) { Some(p) } else { None }
@@ -576,9 +575,6 @@ impl Inner {
                 "p2p_file" => {
                     p2p_signal = crate::p2p_sessions::receive(&tx, &p, &me, &my_dev, now)?;
                 }
-                "neoremote" => {
-                    remote_event = crate::remote_signal::receive(&tx, &p, &me, &my_dev, now)?;
-                }
                 "call" => {
                     if let Some(body) = p.call.clone() {
                         stats.calls.push(crate::calls::Signal { sender: sender.clone(), sdev: sdev.clone(), conv: conv.clone(), ts: p.ts, body });
@@ -597,9 +593,6 @@ impl Inner {
         drop(db);
         if let Some(signal) = p2p_signal {
             self.apply_p2p_signal(signal);
-        }
-        if let Some(event) = remote_event {
-            self.emit(event);
         }
         if let Some((p, body)) = service {
             self.store_service(&p, &body, sender == me)?;
